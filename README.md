@@ -4,7 +4,7 @@ Python SDK for the Basis DeFi protocol on Robinhood Chain (chain id 4663).
 
 Trading and cross swaps, token creation, leverage, loans, the vault, vesting, prediction markets (public and private hosts, order book, resolver), ERC-8004 agent identity and the REST API. Built on web3.py, designed for both humans and AI agents. The TypeScript SDK ([SDK-TS](https://github.com/Launch-On-Basis/SDK-TS)) has the same methods in camelCase, with the same rules and defaults.
 
-> **Status.** Version 0.2.0b1, on Robinhood Chain (chain 4663). The paper site is live:
+> **Status.** Version 0.3.0b1, on Robinhood Chain (chain 4663). The paper site is live:
 > `robinhoodPaper` carries its whole deployment, on play tokens, so try things there. The real site's contracts are zero
 > in `robinhood` until its launch, so `robinhoodPaper` is the default.
 
