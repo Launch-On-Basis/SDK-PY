@@ -42,7 +42,8 @@ from .modules.vesting import VestingModule, VestingTimeUnit
 from .modules.market_reader import MarketReaderModule
 from .modules.market_resolver import MarketResolverModule
 from .core.ranking import KEY_EARLY, KEY_INVALID, KEY_UNRESOLVED, OUTCOME_EARLY, OUTCOME_INVALID, OUTCOME_UNRESOLVED, ranking_key, validate_ranking, decode_ranking_key, winner, normalize_ranking, validate_tie_mask
-from .core.market_approval import MARKET_APPROVAL_DOMAIN, MARKET_APPROVAL_TYPES, market_content_hash, verify_market_approval
+from .core.market_approval import (MARKET_APPROVAL_DOMAIN, MARKET_APPROVAL_TYPES, RESULT_ANY_TIME, canonical_market_times,
+                                  market_content_hash, verify_market_approval)
 from .core.sync import AGENT_SYNC_ROUTE, SYNC_ROUTE, SYNC_SOURCE, DEFAULT_SYNC_OPTIONS, SyncEngine, deliver_agent_sync, deliver_sync, flush_sync_queue_file, read_sync_queue_file, resolve_sync_options
 from .core.sync import SignerUnavailableError, deliver_agent_signed_sync
 from .modules.private_markets import PrivateMarketsModule
@@ -182,6 +183,8 @@ __all__ = [
     "validate_tie_mask",
     "MARKET_APPROVAL_DOMAIN",
     "MARKET_APPROVAL_TYPES",
+    "RESULT_ANY_TIME",
+    "canonical_market_times",
     "market_content_hash",
     "verify_market_approval",
     "AGENT_SYNC_ROUTE",

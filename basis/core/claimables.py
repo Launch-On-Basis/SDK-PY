@@ -14,7 +14,8 @@ from .mains import pair_amount
 from .multicall import multicall, multicall_settled
 from .units import Amount, to_address, to_amount
 
-CLAIMABLE_SECTIONS = ("holder_rewards", "markets", "up_down", "vesting", "vault", "liquidations")
+CLAIMABLE_SECTIONS = ("holder_rewards", "markets", "offer_refunds", "up_down", "vesting", "vault", "liquidations")
+_OFFER_PAGE = 200
 
 _CLAIM_PERIOD = 365 * 86_400
 _LEVERAGE_PAGE = 100
@@ -123,6 +124,41 @@ def _market_ref(m: Any, i: int) -> Any:
     return {"market": market, "host": h if h in ("public", "private") else to_address(h, "host")}
 
 
+def _read_offer_refunds(client, who: str, market: str, host: str, kind: str) -> List[Dict[str, Any]]:
+    """The wallet's offers with money still in them on ``market`` (``host`` from the address book): buy offers on
+    either host, offers against outcomes on the public host. Paged multicalls over every id. Rows: {market, host, kind
+    ('buyOffer' | 'againstOffer'), id, outcomes (the outcomes it buys: one for a buy offer; every outcome but the ones it
+    is against, for an offer against), active (still taking sales; False: done, with money its fills did not use),
+    refund (what a cancel returns now, an Amount in the market's pair asset)}."""
+    h = client.mains._contract(host, "TrancheMarket")
+    name = "TrancheMarket" if kind == "public" else "TrancheMarketPrivate"
+    md = h.functions.getMarketData(market).call()
+    next_buy = h.functions.nextBuyOfferId(market).call()
+    next_bundle = h.functions.nextBundleOfferId(market).call() if kind == "public" else 0
+    pair_of = pair_amount_of(client.mains.get(md[2]))
+    n = int(h.functions.getNumOutcomes(market).call()) if kind == "public" else 0
+    out: List[Dict[str, Any]] = []
+    for start in range(0, next_buy, _OFFER_PAGE):
+        ids = list(range(start, min(start + _OFFER_PAGE, next_buy)))
+        rows = multicall(client, [(h.functions.marketBuyOffers(market, i), name) for i in ids])
+        for i, r in zip(ids, rows):
+            buyer, outcome_id, active, _amount, _price, escrow = r
+            if buyer.lower() == who.lower() and escrow > 0:
+                out.append({"market": market, "host": host, "kind": "buyOffer", "id": i, "outcomes": [int(outcome_id)],
+                            "active": bool(active), "refund": pair_of(escrow)})
+    for start in range(0, next_bundle, _OFFER_PAGE):
+        ids = list(range(start, min(start + _OFFER_PAGE, next_bundle)))
+        rows = multicall(client, [(h.functions.marketBundleOffers(market, i), name) for i in ids])
+        for i, r in zip(ids, rows):
+            buyer, active, mask, _units, _price, escrow = r
+            if buyer.lower() != who.lower() or escrow == 0:
+                continue
+            outcomes = [j for j in range(n) if (mask >> j) & 1 == 1]
+            out.append({"market": market, "host": host, "kind": "againstOffer", "id": i, "outcomes": outcomes,
+                        "active": bool(active), "refund": pair_of(escrow)})
+    return out
+
+
 def _api_reward_tokens(client, who: str) -> List[str]:
     """Holder-reward tokens the API knows for ``who`` (API key): portfolio holdings, traded tokens and loan tokens."""
     p = client.api.get_wallet_portfolio(who) or {}
@@ -145,7 +181,8 @@ def _chain_reward_tokens(client) -> List[str]:
 def get_claimables(client, user: Optional[str] = None, tokens: Optional[Sequence[str]] = None,
                    markets: Optional[Sequence[Any]] = None,
                    up_down_rounds: Optional[Sequence[Any]] = None,
-                   loan_hubs: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+                   loan_hubs: Optional[Sequence[str]] = None,
+                   offer_markets: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     """Implementation of ``BasisClient.get_claimables`` (see there)."""
     if user is not None:
         who = to_address(user, "user")
@@ -157,6 +194,8 @@ def get_claimables(client, user: Optional[str] = None, tokens: Optional[Sequence
     tokens = None if tokens is None else [to_address(t, "tokens") for t in tokens]
     markets = _given_list(markets, "markets", "markets")
     markets = None if markets is None else [_market_ref(m, i) for i, m in enumerate(markets)]
+    offer_markets = _given_list(offer_markets, "offerMarkets", "markets")
+    offer_markets = markets if offer_markets is None else [_market_ref(m, i) for i, m in enumerate(offer_markets)]
     up_down_rounds = _given_list(up_down_rounds, "upDownRounds", "rounds")
     hubs = []
     for h in _given_list(loan_hubs, "loanHubs", "loan hub addresses") or []:
@@ -268,6 +307,44 @@ def get_claimables(client, user: Optional[str] = None, tokens: Optional[Sequence
                 "skipped": [{"market": r["market"], "host": r["host"], "reason": r["skipped"]}
                             for r in got if r["skipped"] is not None]}
 
+    def offer_refunds_job() -> List[Dict[str, Any]]:
+        if offer_markets is not None:
+            refs = list(offer_markets)
+        else:
+            refs = []
+            for m in client.api.paginate_pages(lambda **p: client.api.get_wallet_markets(who, **p), limit=100):
+                refs.append({"market": m["marketToken"], "host": m["host"]} if m.get("host") else m["marketToken"])
+        tranche, tranche_private = client.addresses["tranche"], client.addresses["tranchePrivate"]
+        seen = set()
+        rows: List[Dict[str, Any]] = []
+        for r in refs:
+            market = r["market"] if isinstance(r, dict) else r
+            if market.lower() in seen:
+                continue
+            seen.add(market.lower())
+            given = r.get("host") if isinstance(r, dict) else None
+            host = None
+            kind = "public"
+            if given == "public" or (given and given != "private" and not is_zero_address(tranche)
+                                     and given.lower() == tranche.lower()):
+                host = tranche
+            elif given == "private" or (given and not is_zero_address(tranche_private)
+                                        and given.lower() == tranche_private.lower()):
+                host = tranche_private
+                kind = "private"
+            elif given is None:
+                try:
+                    found = client.market_reader.host_of(market)
+                except Exception:  # noqa: BLE001
+                    found = None
+                if found:
+                    host, kind = found["host"], found["kind"]
+            if not host or is_zero_address(host):
+                continue
+            rows.extend(_read_offer_refunds(client, who, Web3.to_checksum_address(market),
+                                            Web3.to_checksum_address(host), kind))
+        return rows
+
     def up_down_job() -> Dict[str, Any]:
         rounds = up_down_rounds
         if rounds is None:
@@ -342,6 +419,9 @@ def get_claimables(client, user: Optional[str] = None, tokens: Optional[Sequence
     holder_rewards = rewards_res["rows"]
     markets_res = section("markets", client.market_reader.deployed, {"rows": [], "skipped": []}, markets is not None,
                           markets_job)
+    hosts_deployed = (not is_zero_address(client.addresses["tranche"])
+                      or not is_zero_address(client.addresses["tranchePrivate"]))
+    offer_refunds = section("offer_refunds", hosts_deployed, [], offer_markets is not None, offer_refunds_job)
     up_down = section("up_down", client.updown.deployed,
                       {"user": who, "block_number": block_number, "items": [], "totals": []},
                       up_down_rounds is not None, up_down_job)
@@ -364,6 +444,8 @@ def get_claimables(client, user: Optional[str] = None, tokens: Optional[Sequence
         add(r["amount"])
     for r in markets_res["rows"]:
         add(r["pair_payout"])
+    for r in offer_refunds:
+        add(r["refund"])
     for r in up_down["items"]:
         add(r["payout"])
     for r in vesting:
@@ -376,7 +458,7 @@ def get_claimables(client, user: Optional[str] = None, tokens: Optional[Sequence
     return {
         "user": who, "block_number": block_number, "block_time": block_time, "holder_rewards": holder_rewards,
         "skipped_tokens": rewards_res["skipped"], "markets": markets_res["rows"],
-        "skipped_markets": markets_res["skipped"], "up_down": up_down,
+        "skipped_markets": markets_res["skipped"], "offer_refunds": offer_refunds, "up_down": up_down,
         "vesting": vesting, "vault": vault, "liquidations": liquidations,
         "totals": [{"asset": a.asset, "amount": a} for a in sums.values()],
         "skipped": sorted(skipped, key=CLAIMABLE_SECTIONS.index),

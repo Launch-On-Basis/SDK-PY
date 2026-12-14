@@ -661,11 +661,13 @@ class BasisClient:
     def get_claimables(self, user: Optional[str] = None, tokens: Optional[Sequence[str]] = None,
                        markets: Optional[Sequence[Any]] = None,
                        up_down_rounds: Optional[Sequence[Any]] = None,
-                       loan_hubs: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+                       loan_hubs: Optional[Sequence[str]] = None,
+                       offer_markets: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
         """What ``user`` (default: the signer) can claim now, read from the chain: holder rewards per token, market
-        redemptions, Up/Down payouts, vesting claimables, vault rewards (the part ``claim`` pays) and liquidation
-        leftovers (loans, leverage positions, vesting loans awaiting settlement, each with its claim deadline),
-        plus the sum per asset.
+        redemptions, money still locked in the user's buy offers and offers against outcomes (``offer_refunds``: nothing
+        refunds an open offer at the result; cancel it to collect), Up/Down payouts, vesting claimables, vault rewards
+        (the part ``claim`` pays) and liquidation leftovers (loans, leverage positions, vesting loans awaiting
+        settlement, each with its claim deadline), plus the sum per asset.
 
         The market / round lists come from the API: pass them in, or leave one out (None) to fetch it (API key; the
         signer reading itself with only a session uses the /me routes); pass ``[]`` to skip that section. ``tokens``
@@ -675,7 +677,9 @@ class BasisClient:
         rewards for the wallet too); a list passed replaces all of these. ``markets``: addresses or
         ``{"market", "host"}`` dicts (any other entry:
         ValidationError("markets") naming its index, before any read; default: the wallet's resolved and invalidated
-        markets, every page). ``up_down_rounds``: ``{"asset", "tf", "round_id"}``
+        markets, every page). ``offer_markets``: markets to check for money still locked in the wallet's buy offers and
+        offers against outcomes (resolved or not; same entries as ``markets``; default: ``markets`` when it is given,
+        else every market of the wallet, every page, any status). ``up_down_rounds``: ``{"asset", "tf", "round_id"}``
         dicts or ``(asset, tf, round_id)`` tuples (default: ``claimableBets`` of the wallet's Up/Down record).
         ``loan_hubs``: older loan-hub addresses to read on top of the address book's
         (``loans.at_hub(hub)``): their loans count for the liquidation leftovers and the holder-reward token list
@@ -686,19 +690,24 @@ class BasisClient:
         skipped_tokens: [{token, quote_token (the token it trades against), reason ('unknown main')}] (tokens with
         rewards that trade against no known main: not valued, the others still read), markets:
         redeemables with token_payout > 0, skipped_markets: [{market, host, reason ('unknown host' | 'unknown
-        market')}], up_down (``updown.get_claimable`` over the rounds), vesting: [{id, token, claimable (Amount)}]
+        market')}], offer_refunds: [{market, host, kind ('buyOffer': shares of one outcome, cancel with
+        ``order_book.cancel_buy_offer(market, id)`` | 'againstOffer': an offer against outcomes, cancel with
+        ``order_book.cancel_against_offer(market, id)``), id, outcomes (the outcomes it buys), active (still taking sales; cancelling also stops it), refund (Amount, pair asset: what a
+        cancel returns now)}] (refund > 0 only), up_down (``updown.get_claimable`` over the rounds), vesting: [{id, token,
+        claimable (Amount)}]
         (beneficiary vestings with claimable > 0), vault: [{main, vault, earned, claimable}] (claimable = min(earned,
         available_stasis) > 0), liquidations: [{kind ('hubLoan' | 'leverage' | 'vestingLoan'), main, hub (the loan
         hub the loan is on; None for leverage), id, loan_id, token, amount (Amount, collateral token), liquidated_at,
         claim_deadline (liquidated_at + 365 days), claim_expired}],
-        totals: [{asset, amount}] (sum per asset, first-seen order, non-zero only; vesting-loan leftovers not counted:
+        totals: [{asset, amount}] (sum per asset, first-seen order, non-zero only, offer refunds included; vesting-loan
+        leftovers not counted:
         they return to their schedule), skipped: sections whose contract is not deployed, failed: [{section, source,
         message, error}] (a section that could not be read, source None, or one of its sources: holder-reward token
         lists 'portfolio' (API key), 'chain' (no API key), 'leverage', 'loans', 'vesting', or liquidation reads
         'loans', 'leverage', 'vesting'; the other sections are still returned)}. Section names:
-        'holder_rewards', 'markets', 'up_down', 'vesting', 'vault', 'liquidations'.
+        'holder_rewards', 'markets', 'offer_refunds', 'up_down', 'vesting', 'vault', 'liquidations'.
         """
-        return _get_claimables(self, user, tokens, markets, up_down_rounds, loan_hubs)
+        return _get_claimables(self, user, tokens, markets, up_down_rounds, loan_hubs, offer_markets)
 
 
     @classmethod

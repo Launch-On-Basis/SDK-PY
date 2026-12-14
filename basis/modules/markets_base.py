@@ -29,7 +29,7 @@ from ..core.events import add_missing_event_warning
 from ..core.loans import (check_deadline, is_asset_paused, pair_asset_paused, pair_asset_paused_message,
                           refuse_paused_asset)
 from ..core.mains import MainInfo, pair_amount
-from ..core.market_approval import verify_market_approval
+from ..core.market_approval import RESULT_ANY_TIME, canonical_market_times, verify_market_approval
 from ..core.ranking import OUTCOME_INVALID, OUTCOME_UNRESOLVED, normalize_ranking, whole_number
 from ..core.revert import BasisContractError
 from ..core.units import MAX_UINT256, Amount, check_text, opt_uint, parse_amount, to_address, to_amount, to_bool, to_uint
@@ -86,7 +86,21 @@ _GATE_MAX_OUTCOMES = 150
 _GATE_MAX_OUTCOME_LEN = 120
 _GATE_MIN_END_AHEAD_S = 60 * 60 + 60
 _GATE_MAX_END_AHEAD_S = 1825 * 86_400
+_GATE_MS_THRESHOLD = 100_000_000_000
 _GATE_SYMBOL = re.compile(r"[A-Za-z0-9]{1,16}")
+_OWN_CLOSES_SLOT_BUDGET = 450
+
+
+def _name_slots(outcomes: Sequence[str]) -> int:
+    """Storage slots of the answer names: one up to 31 bytes, then one more per 32 bytes. The same budget (450) holds a
+    market without own closes too: 150 answers of 64 bytes (3 slots each) is the most that fits."""
+    slots = 0
+    for o in outcomes:
+        b = len(o.encode("utf-8"))
+        slots += 1 if b <= 31 else 1 + -(-b // 32)
+    return slots
+
+END_TIME_REQUIRED = "Set end_time (the event's start is best) or pass open_ended=True for an open question."
 
 _ART_ID_RE = re.compile(r"(answers|coins|crypto|money|politics|flags|sports|weather|science|tech|entertainment|time|"
                         r"animals|shapes|glyphs)/[a-z0-9][a-z0-9-]{0,47}")
@@ -154,7 +168,7 @@ def _check_market_text(name: Any, symbol: Any, outcomes: Any, required: bool = F
 
 
 def _check_gate_inputs(name: str, symbol: str, outcomes: Sequence[str], description: Any, end_time: int,
-                       now: int) -> None:
+                       times: Dict[str, Any], now: int) -> None:
     """The approval request's input rules, on the strings as the API trims them (JS ``trim()``), with ``now`` its clock
     (unix seconds). Only checked when an approval is requested."""
     n = _js_trim(name)
@@ -179,6 +193,99 @@ def _check_gate_inputs(name: str, symbol: str, outcomes: Sequence[str], descript
     if end_time > now + _GATE_MAX_END_AHEAD_S:
         raise ValidationError("endTime", f"The market approval needs endTime within 1825 days "
                                          f"({now + _GATE_MAX_END_AHEAD_S}); got {end_time}.")
+    ev = times["event_end"]
+    if ev > _GATE_MS_THRESHOLD:
+        raise ValidationError("eventEnd", f"eventEnd looks like milliseconds ({ev}): send unix seconds.")
+    if ev > now + _GATE_MAX_END_AHEAD_S:
+        raise ValidationError("eventEnd", f"The market approval needs eventEnd within 1825 days "
+                                          f"({now + _GATE_MAX_END_AHEAD_S}); got {ev}.")
+    for c in times["option_closes"]:
+        if c == 0:
+            continue
+        if c < now + _GATE_MIN_END_AHEAD_S:
+            raise ValidationError("optionCloses", f"The market approval needs every own close 0 (with the market) or at "
+                                                  f"least {_GATE_MIN_END_AHEAD_S} s ahead ({now + _GATE_MIN_END_AHEAD_S}); "
+                                                  f"got {c}.")
+
+
+def _create_times(open_ended: Any, event_end: Any, option_closes: Any, end_time: int, outcomes: Sequence[str],
+                  tranche_count: int, market_type: str) -> Dict[str, Any]:
+    """The times of a create, before any read, in the canonical form (:func:`canonical_market_times`): exactly one of
+    ``end_time`` (above 0) or ``open_ended=True`` ('endTime'); a results time only on a dated market ('eventEnd');
+    per-answer closes only on a dated, winner-takes-all market whose result is due at the close, one per answer, each
+    before ``end_time``, at least one with the market, and within the gas line ('optionCloses'). The clock rules:
+    :func:`_check_times_ahead`. Same rules and messages in TS."""
+    oe = to_bool(open_ended, "openEnded", False)
+    if oe and end_time != 0:
+        raise ValidationError("endTime", f"Give end_time or open_ended=True, not both: {END_TIME_REQUIRED}")
+    if not oe and end_time == 0:
+        raise ValidationError("endTime", END_TIME_REQUIRED)
+    t = canonical_market_times(end_time, event_end, option_closes if market_type == "public" else None, market_type)
+    if t["event_end"] != 0 and end_time == 0:
+        raise ValidationError("eventEnd", "event_end needs a dated market: an open-ended market takes its result any time "
+                                          "already (leave event_end out, or set end_time).")
+    closes = t["option_closes"]
+    n = len(outcomes)
+    if not closes:
+        if _name_slots(outcomes) > _OWN_CLOSES_SLOT_BUDGET:
+            raise ValidationError("outcomes", f"{n} answers with these names do not fit in one transaction: shorten them "
+                                              "(64 bytes or less each at 150 answers).")
+        return t
+    if end_time == 0:
+        raise ValidationError("optionCloses", "Answers can close on their own dates only on a dated market (set end_time).")
+    if t["event_end"] != 0:
+        raise ValidationError("optionCloses", "Answers can close on their own dates only when the result is due at the close "
+                                              "(eventEnd 0).")
+    if tranche_count != 1:
+        raise ValidationError("optionCloses", "Answers can close on their own dates only on a winner-takes-all market "
+                                              "(tranche_bp [10000]).")
+    if len(closes) != n:
+        raise ValidationError("optionCloses", f"option_closes needs one value per answer ({n}), or none; got {len(closes)}.")
+    for i, c in enumerate(closes):
+        if c >= end_time:
+            raise ValidationError("optionCloses", f"option_closes[{i}] ({c}) is after endTime ({end_time}): an answer's own "
+                                                  "close must be before it (0 = with the market).")
+    if 0 not in closes:
+        raise ValidationError("optionCloses", "At least one answer must close with the market (0, at endTime).")
+    if _name_slots(outcomes) + 2 * n > _OWN_CLOSES_SLOT_BUDGET:
+        raise ValidationError("optionCloses", f"{n} answers that close on their own dates do not fit in one transaction "
+                                              "with these answer names: shorten them (31 bytes or less each at 150 "
+                                              "answers) or drop the own closes.")
+    return t
+
+
+def _check_times_ahead(times: Dict[str, Any], t: int) -> None:
+    """The clock rules of a create's times at chain time ``t``: end_time and every own close at least 60 s ahead of the
+    next block."""
+    if times["end_time"] != 0 and times["end_time"] < t + 61:
+        raise ValidationError("endTime", f"endTime must be at least 60 s ahead of the next block ({t + 61}); "
+                                         f"got {times['end_time']}.")
+    for i, c in enumerate(times["option_closes"]):
+        if c != 0 and c < t + 61:
+            raise ValidationError("optionCloses", f"optionCloses[{i}] must be 0 (with the market) or at least 60 s ahead of "
+                                                  f"the next block ({t + 61}); got {c}.")
+
+
+def _signed_times(signed: Dict[str, Any], asked: Dict[str, Any], clock: int) -> Dict[str, Any]:
+    """The times an approval signs, which go on chain: each must equal the one asked for (``asked``, canonical), or the
+    approval is for another market ('Invalid approval'). A field the approval does not echo keeps the asked value (the
+    local hash check then proves it). ``clock``: now, in unix seconds."""
+    event_end = asked["event_end"]
+    if signed.get("eventEnd") is not None:
+        ev = int(signed["eventEnd"])
+        if ev != asked["event_end"] and not (ev == RESULT_ANY_TIME and RESULT_ANY_TIME < asked["event_end"] <= clock):
+            raise ValidationError("Invalid approval", f"The approval signs eventEnd {ev}, but {asked['event_end']} was "
+                                                      "requested.")
+        event_end = ev
+    option_closes = asked["option_closes"]
+    if signed.get("optionCloses") is not None:
+        got = [int(c) for c in signed["optionCloses"]]
+        if got != list(asked["option_closes"]):
+            raise ValidationError("Invalid approval", f"The approval signs optionCloses [{', '.join(str(c) for c in got)}], "
+                                                      f"but [{', '.join(str(c) for c in asked['option_closes'])}] was "
+                                                      "requested.")
+        option_closes = got
+    return {"end_time": asked["end_time"], "event_end": event_end, "option_closes": option_closes}
 
 
 def _check_outcome_art(art: Any, labels: Optional[Sequence[str]]) -> None:
@@ -233,11 +340,11 @@ _DEAD_APPROVAL_REASONS = ("Approval expired", "Approval already used")
 
 
 def _dead_approval(e: BaseException) -> bool:
-    """A refusal that says the approval itself can no longer be used: it expired, or its signed endTime is too close now
-    (the SDK's own checks), or the host reverted the create with 'Approval expired' / 'Approval already used'. Such an
-    error carries no approval. TS: deadApproval."""
+    """A refusal that says the approval itself can no longer be used: it expired, or a signed time (endTime, an answer's
+    own close) is too close now (the SDK's own checks), or the host reverted the create with 'Approval expired' /
+    'Approval already used'. Such an error carries no approval. TS: deadApproval."""
     if isinstance(e, ValidationError):
-        return e.rule in ("Approval expired", "endTime")
+        return e.rule in ("Approval expired", "endTime", "optionCloses")
     return isinstance(e, BasisContractError) and e.reason in _DEAD_APPROVAL_REASONS
 
 
@@ -283,8 +390,9 @@ class MarketsBase(BaseModule):
         raise NotImplementedError
 
     def _send_create(self, c: Dict[str, Any]) -> Dict[str, Any]:
-        """Send ``createMarket`` with the host's own struct. ``c`` keys: name, symbol, outcomes, end_time, tranche_bp,
-        main, frozen, presale_tokens, seed, private_event, deadline, signature, value."""
+        """Send ``createMarket`` with the host's own struct. ``c`` keys: name, symbol, outcomes, end_time, event_end (the
+        signed results time, 0 = at end_time), option_closes (the signed per-answer closes, [] = none; the private host
+        never sends any), tranche_bp, main, frozen, presale_tokens, seed, private_event, deadline, signature, value."""
         raise NotImplementedError
 
     def get_final_tie_mask(self, market: str) -> int:
@@ -331,7 +439,7 @@ class MarketsBase(BaseModule):
         name: str,
         symbol: str,
         outcomes: Sequence[str],
-        end_time: int,
+        end_time: Optional[int] = None,
         tranche_bp: Optional[Sequence[Union[int, float]]] = None,
         main: Optional[str] = None,
         frozen: bool = False,
@@ -339,9 +447,12 @@ class MarketsBase(BaseModule):
         seed: Optional[HumanAmount] = None,
         description: Optional[str] = None,
         approval: Optional[Dict[str, Any]] = None,
+        open_ended: Optional[bool] = None,
+        event_end: Optional[int] = None,
+        option_closes: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """Create a market. Pre-checks every host rule, then (gating on) gets an approval from the API unless one is
-        passed, verifies it locally and sends the approved strings verbatim; approves the seed in the pair asset and
+        passed, verifies it locally and sends the approved values verbatim; approves the seed in the pair asset and
         sends the exact creation fee."""
         host = self.address
         sender = self._account
@@ -353,7 +464,7 @@ class MarketsBase(BaseModule):
         outcomes = [o.strip(_ASCII_WS) for o in outcomes]
         if any(not o for o in outcomes):
             raise ValidationError("outcomes", "Outcome labels must not be empty.")
-        end_time = to_uint(end_time, "endTime")
+        end_time = 0 if end_time is None else to_uint(end_time, "endTime")
         if tranche_bp is not None and not isinstance(tranche_bp, (list, tuple)):
             raise ValidationError("trancheBP", "tranche_bp must be a list of whole numbers of bps.")
         tranche_bp = list(tranche_bp) if tranche_bp is not None else [10000]
@@ -362,6 +473,7 @@ class MarketsBase(BaseModule):
         if presale_tokens > _MAX_PRESALE_TOKENS:
             raise ValidationError("presaleTokens", f"presaleTokens counts whole tokens and is at most {_MAX_PRESALE_TOKENS}; "
                                                    f"got {presale_tokens}.")
+        times = _create_times(open_ended, event_end, option_closes, end_time, outcomes, len(tranche_bp), self.market_type)
 
         main = _main_arg(main) if main else None
         try:
@@ -399,17 +511,16 @@ class MarketsBase(BaseModule):
             )
 
         def check_end_time(t: int) -> None:
-            if end_time != 0 and end_time < t + 61:
-                raise ValidationError(
-                    "endTime",
-                    f"endTime must be 0 (open-ended) or at least 60 s ahead of the next block ({t + 61}); got {end_time}.",
-                )
+            _check_times_ahead(times, t)
 
         check_end_time(now)
         outcome_cap = min(max_outcomes, HARD_MAX_OUTCOMES)
         tranche_bp = self._check_outcomes_and_tranches(len(outcomes), tranche_bp, outcome_cap)
+        clock = max(now, int(time.time()))
+        if approval is None and RESULT_ANY_TIME < times["event_end"] <= clock:
+            times = {**times, "event_end": RESULT_ANY_TIME}
         if gating and approval is None:
-            _check_gate_inputs(name, symbol, outcomes, description, end_time, max(now, int(time.time())))
+            _check_gate_inputs(name, symbol, outcomes, description, end_time, times, clock)
 
         sizes = self._reader.market_sizes(host, main_addr, len(outcomes))
         floor = min_units * sizes["unit"]
@@ -470,7 +581,8 @@ class MarketsBase(BaseModule):
             )
 
         used: Optional[Dict[str, Any]] = None
-        sent: Dict[str, Any] = {"name": name, "symbol": symbol, "outcomes": outcomes}
+        sent: Dict[str, Any] = {"name": name, "symbol": symbol, "outcomes": outcomes, "endTime": end_time,
+                                "eventEnd": times["event_end"], "optionCloses": list(times["option_closes"])}
         if gating:
             if is_zero_address(signer):
                 raise ValidationError(
@@ -488,6 +600,8 @@ class MarketsBase(BaseModule):
                     description=description,
                     outcomes=outcomes,
                     end_time=end_time,
+                    event_end=times["event_end"],
+                    option_closes=times["option_closes"],
                     main=main_addr,
                     seed_amount=seed_raw,
                     private_event=private_event if self.market_type == "private" else None,
@@ -510,11 +624,13 @@ class MarketsBase(BaseModule):
                 used = {"signature": res["signature"], "deadline": res["deadline"], "signed": res["signed"]}
                 content_hash = res.get("content_hash")
             signed = used["signed"]
-            sent = {"name": signed["name"], "symbol": signed["symbol"], "outcomes": list(signed["outcomes"])}
             if signed.get("endTime") is not None and int(signed["endTime"]) != end_time:
                 raise ValidationError(
                     "Invalid approval", f"The approval signs endTime {signed['endTime']}, but {end_time} was requested."
                 )
+            times = _signed_times(signed, times, clock)
+            sent = {"name": signed["name"], "symbol": signed["symbol"], "outcomes": list(signed["outcomes"]),
+                    "endTime": end_time, "eventEnd": times["event_end"], "optionCloses": list(times["option_closes"])}
             if used["deadline"] <= now:
                 raise ValidationError(
                     "Approval expired", f"The approval expired at {used['deadline']} (chain time {now}). Request a new one."
@@ -537,6 +653,8 @@ class MarketsBase(BaseModule):
                 expected_signer=signer,
                 content_hash=content_hash,
                 end_time=end_time,
+                event_end=times["event_end"],
+                option_closes=times["option_closes"],
             )
 
         try:
@@ -561,6 +679,8 @@ class MarketsBase(BaseModule):
                 "symbol": sent["symbol"],
                 "outcomes": sent["outcomes"],
                 "end_time": end_time,
+                "event_end": times["event_end"],
+                "option_closes": list(times["option_closes"]),
                 "tranche_bp": tranche_bp,
                 "main": main_addr,
                 "frozen": frozen,
@@ -814,14 +934,15 @@ class MarketsBase(BaseModule):
             return {"image_url": image_url, "metadata": None, "upload_error": _upload_error_of("metadata", e)}
 
     def _check_outcomes_and_tranches(self, n: int, bp: Sequence[Any], cap: int) -> List[int]:
-        """2..cap outcomes; tranche_bp: 1-10 entries, <= outcomes, each at least n bps, non-increasing, sum 10000.
-        Returns the slices as ints."""
+        """2..cap outcomes; tranche_bp: 1-10 entries, fewer than the outcomes, each at least n bps, non-increasing, sum
+        10000. Returns the slices as ints."""
         if n < 2 or n > cap:
             raise ValidationError("outcomes", f"A market needs 2-{cap} outcomes; got {n}.")
         if len(bp) < 1 or len(bp) > MAX_TRANCHES:
             raise ValidationError("trancheBP", f"trancheBP needs 1-{MAX_TRANCHES} entries; got {len(bp)}.")
-        if len(bp) > n:
-            raise ValidationError("trancheBP", f"trancheBP has {len(bp)} slices but the market has only {n} outcomes.")
+        if len(bp) >= n:
+            raise ValidationError("trancheBP", f"trancheBP has {len(bp)} places but the market has {n} outcomes: it "
+                                               "needs fewer places than outcomes.")
         out: List[int] = []
         total = 0
         for i, b in enumerate(bp):
@@ -948,8 +1069,9 @@ class MarketsBase(BaseModule):
     def check_buy(self, market: str, outcome: int, buyer: Optional[str] = None,
                   input: Optional[str] = None) -> Dict[str, Any]:  # noqa: A002
         """Read-only bet eligibility: the rules ``buy`` checks before sending, in order. Host paused, market resolved,
-        outcome range; then on the public host end_time and a live proposal (dated or open-ended), on the private host
-        the invite list, end_time and the first vote (open-ended); then the frozen whitelist, whether bets can be paid in
+        outcome range; then on the public host the outcome's betting close (its own close, else end_time) and a live
+        proposal (dated or open-ended), on the private host the invite list, the close and the first panel vote (dated
+        markets too); then the frozen whitelist, whether bets can be paid in
         right now ('convert closed') and the market's main is on an active pair ('pair not active'; a bet paid in the
         market token itself with no fee is not affected), and, for a bet paid in anything but the market token or the
         main (or with a bet fee), whether the main's trading has opened ('Trading is not enabled') and whether an issuer
@@ -979,15 +1101,21 @@ class MarketsBase(BaseModule):
         n = self.get_num_outcomes(market)
         now = self._chain_time()
         frozen = self._contract(market, "FactoryToken").functions.frozen().call()
+        closes = [] if md["end_time"] == 0 else list(self._host.functions.optionCloses(market).call())
         if paused:
             return {"reason": "host paused", "message": f"The {self.market_type} market host is paused: no bets."}
         if md["resolved"]:
             return {"reason": "market resolved", "message": f"Market {market} is resolved: betting is over."}
         if not _is_int(outcome) or outcome < 0 or outcome >= n:
             return {"reason": "outcome", "message": f"outcome must be 0-{n - 1}; got {outcome}."}
+        o = int(outcome)
+        close = 0 if md["end_time"] == 0 else ((closes[o] if o < len(closes) else 0) or md["end_time"])
         closed = None
-        if md["end_time"] != 0 and now + 1 >= md["end_time"]:
-            closed = {"reason": "Betting closed", "message": f"Betting closed at {md['end_time']} (chain time {now})."}
+        if close != 0 and now + 1 >= close:
+            closed = {"reason": "Betting closed",
+                      "message": (f"Betting on outcome {o} closed at {close} (chain time {now}); listed shares of it can "
+                                  "still be bought." if close < md["end_time"] else
+                                  f"Betting closed at {close} (chain time {now}); listed shares can still be bought.")}
         host_block = self._precheck_buy_host(market, md, buyer, closed)
         if host_block:
             return host_block

@@ -79,9 +79,9 @@ Address-book keys use the TS spelling (camelCase). A chain without a preset is a
 | `client.vesting` | Vesting schedules, `get_vestings_of`, loans on vested tokens, renounce, repay-extend-reborrow |
 | `client.leverage_simulator` | Leverage, loan and floor simulations (pure reads). A floor is measured in the pair asset, and the pair asset itself can move |
 | `client.market_reader` | Bet quotes, live market state, redeemables, sliced redemption plans |
-| `client.prediction_markets` | Public host: gated create, `check_buy`, buy with any accepted input token (with a deadline), redeem |
+| `client.prediction_markets` | Public host: gated create (close time, results time, per-answer closes), `check_buy`, buy with any accepted input token (with a deadline), redeem; sets for market makers (mint, return, earn-back, matching) |
 | `client.private_markets` | Private host: voter panels, ranked votes, finalize window |
-| `client.order_book` | Limit orders on market shares (both hosts, with `max_cost` and an AMM sweep) |
+| `client.order_book` | Listings and buy offers on market shares (both hosts), offers against outcomes (public): fills with `max_cost`, an AMM sweep, repricing, the book's price cap, cancels that collect every refund |
 | `client.resolver` | Ranked propose/dispute/veto/vote with bonds, status helper, ranking keys |
 | `client.updown` | Up/Down rounds: not enabled yet |
 | `client.agent` | ERC-8004 agent identity on the chain's registry: register, the signed first sync (`sync_signed`), update. `create(agent=...)` onboards a new agent wallet |
@@ -105,6 +105,10 @@ Wrappers for the API's OpenAPI spec, in ten domains: auth, content, tokens, mark
 - **Deployment checks.** `client.<module>.deployed` reports a zero address; `contracts_check` compares the chain id and the deployment with the site's `/contracts.json`. The sites publish no addresses: the SDK's address book is the source.
 - **No gas sponsorship.** Transactions pay gas normally.
 - **Bundled creation**: `create_token_with_metadata` and `create_market_with_metadata` create the token or market, then upload its image and IPFS metadata. The image argument and the credentials are checked before any gas. An upload that fails after the create does not raise (the tx is confirmed): the result carries `upload_error` (`{stage, code, status, message}`, the failed step's field None) and a `warnings` entry; finish with `factory.retry_token_metadata(token, ...)` / `prediction_markets.retry_market_metadata(market, ...)` (no tx), never by creating again.
+- **Market times.** `create_market` takes `end_time` (when betting closes; for an event, its start) or `open_ended=True`, never neither. Optional: `event_end` (when the result is due: later than the close for a race, `RESULT_ANY_TIME` when it can come any time) and, on public winner-takes-all markets, `option_closes` (each answer's own close). The times are part of the BASIS approval and are sent in one canonical form. `market_reader.get_times` reads them back.
+- **Closed outcomes still trade.** Once betting on an outcome has closed, the pool takes no bets on it, but listed shares and buy offers still trade on the order book up to its price cap (`order_book.get_share_price` returns `{"price", "closed"}`). A listing that follows the pool price stops filling then, and a new listing needs a price. New listings and buy offers are worth at least one unit of the market's main.
+- **The buyer pays the fee on the order book.** A seller receives the whole price. A buy offer locks its price plus the buyer's fee; nothing refunds an open offer at the result, so cancel it to collect (`get_claimables` lists it under `offer_refunds`; `cancel_buy_offer` or `cancel_against_offer`).
+- **Proposing results.** A result can be proposed from its results time. Once betting has closed, BASIS proposes first for a short window (`resolver.get_status(market)["deadlines"]["propose_from"]`), then every wallet may. BASIS can also propose earlier when a result is known early, so a dated market can stop taking bets, or be resolved, before its end time. A dispute, a vote or a veto may name any answer, also one whose own close has not passed.
 
 ## Links
 

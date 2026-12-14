@@ -6,9 +6,10 @@ the resolver's ``BOND_TOKEN`` (the exact amount is approved per action).
 
 Keys are lowercase 0x-hex strings (see ``core/ranking.py``). Results are dicts with snake_case keys:
 
-- constants: DISPUTE_PERIOD, PROPOSAL_PERIOD, VETO_PERIOD, MIN_QUORUM, EARLY_FAST_PERIOD (seconds / counts),
-  PROPOSAL_BOND, BOND_CAP, BOND_MAX, VETO_FLOOR, TRUSTED_BOND (raw BOND_TOKEN), BOND_TOKEN, BOND_UNIT (one whole
-  BOND_TOKEN, raw)
+- constants: DISPUTE_PERIOD, PROPOSAL_PERIOD, VETO_PERIOD, MIN_QUORUM, EARLY_FAST_PERIOD, HOUSE_WINDOW (seconds /
+  counts; HOUSE_WINDOW: on a dated market whose betting has closed, only BASIS proposes for this long after the results
+  time, or end_time whichever is later; then every wallet may), PROPOSAL_BOND, BOND_CAP, BOND_MAX, VETO_FLOOR,
+  TRUSTED_BOND (raw BOND_TOKEN), BOND_TOKEN, BOND_UNIT (one whole BOND_TOKEN, raw)
 - decoded key: key, kind ('outcome' | 'early' | 'invalid' | 'unresolved' | 'ranking'), + outcome / ranking, tie_mask
 - dispute: proposer, disputer, vetoer, original_key, disputed_key, veto_key (decoded or None), proposer_bond,
   disputer_bond, veto_bond, dispute_start_time
@@ -41,7 +42,6 @@ from ..core.revert import classify_error
 from ..core.units import to_address, to_uint
 
 RULES_RULE = "Rules: not qualified"
-PROPOSE_DELAY = 15 * 60
 
 PROPOSAL_RULES_ABI = [{
     "type": "function", "name": "qualifiesForProposal", "stateMutability": "view",
@@ -50,8 +50,8 @@ PROPOSAL_RULES_ABI = [{
 }]
 
 _CONSTANT_NAMES = ("DISPUTE_PERIOD", "PROPOSAL_PERIOD", "VETO_PERIOD", "PROPOSAL_BOND", "MIN_QUORUM",
-                   "EARLY_FAST_PERIOD", "BOND_CAP", "BOND_MAX", "VETO_FLOOR", "TRUSTED_BOND")
-_INT_CONSTANTS = ("DISPUTE_PERIOD", "PROPOSAL_PERIOD", "VETO_PERIOD", "MIN_QUORUM", "EARLY_FAST_PERIOD")
+                   "EARLY_FAST_PERIOD", "BOND_CAP", "BOND_MAX", "VETO_FLOOR", "TRUSTED_BOND", "HOUSE_WINDOW")
+_INT_CONSTANTS = ("DISPUTE_PERIOD", "PROPOSAL_PERIOD", "VETO_PERIOD", "MIN_QUORUM", "EARLY_FAST_PERIOD", "HOUSE_WINDOW")
 
 _FAIL_MESSAGES = {
     "Not a ranked market": "This market is not registered on a ranked host with its resolver.",
@@ -61,7 +61,50 @@ _FAIL_MESSAGES = {
     "disputed": "The proposal is disputed: use finalize_market after the vote.",
     "notInDispute": "The market is not in dispute.",
     "inVeto": "The market was vetoed: only BASIS can resolve it now.",
+    "Veto needs a third result": "The vote has no winner (no quorum, or a tie), so a veto must name a third result: neither "
+                                 "the proposal nor the dispute's result.",
+    "Cannot veto to the vote winner": "A veto names a result other than the one that won the vote.",
 }
+
+
+def _results_from_of(s: Dict[str, Any], picks: Optional[Sequence[int]]) -> int:
+    """The host's results time of ``picks`` (``resultsFrom``): 0 on an open-ended market; ``event_end`` if set; INVALID
+    (``[]``): ``end_time``; a ranking: the latest betting close among its outcomes. ``picks`` None: the earliest result
+    of the market (``event_end``, else the earliest outcome close). Same rule in TS."""
+    if s["end_time"] == 0:
+        return 0
+    if s["event_end"] != 0:
+        return s["event_end"]
+    closes = s["option_closes"]
+    if picks is None:
+        m = s["end_time"]
+        for c in closes:
+            if 0 < c < m:
+                m = c
+        return m
+    if len(picks) == 0:
+        return s["end_time"]
+    frm = 0
+    for p in picks:
+        c = closes[p] if 0 <= p < len(closes) else 0
+        frm = max(frm, c or s["end_time"])
+    return frm or s["end_time"]
+
+
+def _propose_opens_at(s: Dict[str, Any], picks: Optional[Sequence[int]], house: bool, house_window: int) -> int:
+    """When a proposal of ``picks`` opens for a wallet (``house``: a trusted proposer), as
+    under the resolver's proposal rule: at the results time for BASIS (when its window opens; a trusted proposer may
+    also propose any result before it, see ``_check_propose``); for everyone else at once from it while betting is open
+    (before ``end_time``), else from max(results time, end_time) + HOUSE_WINDOW. 0 on an open-ended market.
+    ``s["now"]`` decides which side of ``end_time`` it is."""
+    if s["end_time"] == 0:
+        return 0
+    frm = _results_from_of(s, picks)
+    if house:
+        return frm
+    if frm < s["end_time"] and s["now"] + 1 < s["end_time"]:
+        return frm
+    return max(frm, s["end_time"]) + house_window
 
 
 def _cs(address: str) -> str:
@@ -331,8 +374,9 @@ class MarketResolverModule(BaseModule):
         return int(self._r(self._resolver_for(market)).voterCount().call())
 
     def is_trusted_proposer(self, addr: str, market: Optional[str] = None) -> bool:
-        """Trusted proposers post the flat ``TRUSTED_BOND`` to propose or to dispute, skip the optional proposal rule, and
-        may propose INVALID on a dated market before its end_time (a cancelled event, a broken question)."""
+        """Trusted proposers (BASIS's wallets) post the flat ``TRUSTED_BOND`` to propose or to dispute, skip the optional
+        proposal rule, and may propose any result on a dated market at any time: INVALID for a cancelled event or a
+        broken question, the real result once it is known early."""
         addr = to_address(addr, "addr")
         return self._r(self._resolver_for(market)).trustedProposer(addr).call()
 
@@ -376,15 +420,30 @@ class MarketResolverModule(BaseModule):
         current tally, deadlines and, for ``user`` (default: the signer), which actions are possible now.
 
         Keys: market, resolver, host, now, has_proposal, invalid_live (INVALID is the live proposal, or a panel voter
-        voted INVALID in the current round: no order fills), in_dispute, in_veto, is_resolved, final_outcome,
+        voted INVALID in the current round: no order fills), invalid_held (two panel votes for INVALID in one round: the
+        book stays stopped until the dispute ends, even if the round reopens), event_end (when the result is due, as set
+        at creation: 0 = at the close; at or before the creation = any time), option_closes (each outcome's betting
+        close: its own, else end_time; all 0 when open-ended), option_closes_set (some outcomes close before end_time: a
+        proposal naming one waits for its close, BASIS's wallets excepted; a dispute, a vote or a veto may name any
+        outcome, also one whose own close has not passed), in_dispute, in_veto, is_resolved, final_outcome,
         current_round, dispute, tally, voter_count (voters on the panel now: a dispute resolves only with at least
         MIN_QUORUM votes), early_resets, constants, required_bond, dispute_bond and veto_bond (what a
-        dispute by the user or a veto would post now, None with no live proposal), deadlines {propose_from_creator,
-        propose_from_others (a trusted proposer may propose INVALID before both), + dispute_until,
-        finalize_uncontested_from (undisputed proposal) / vote_until, veto_from, finalize_from, early_fast_from (in
-        dispute)}, and with a user: user {address, is_voter, is_trusted_proposer, has_voted, actions {propose (a
-        ranking), propose_invalid (as propose, except that a trusted proposer may do it before the propose window
-        opens), dispute, finalize_uncontested, vote, veto, finalize_market: {allowed, reason?}}}.
+        dispute by the user or a veto would post now, None with no live proposal), deadlines {propose_from {house,
+        public} (from when a result may be proposed: the earliest result; a ranking naming outcomes with later closes
+        waits for the latest of them; ``house`` is the results time, when BASIS's window opens; ``public`` is for every
+        other wallet, the creator included: before end_time anyone may propose from the results time at once; once
+        betting has closed, the first HOUSE_WINDOW after the results time is for BASIS. 0 / 0 on an open-ended market,
+        any time. BASIS's wallets may also propose any result before ``house``, for example when the result is known
+        early, so a dated market can stop taking bets, or be resolved, before its end_time), house_window_ends (dated
+        market: from this time every wallet may propose, max(results time,
+        end_time) + HOUSE_WINDOW; None when open-ended), + dispute_until, finalize_uncontested_from (undisputed proposal)
+        / vote_until, veto_from, finalize_from, early_fast_from (in dispute: EARLY may finalize from here when it leads
+        alone with a quorum and with the votes of more than half the panel; any other EARLY lead waits for
+        finalize_from)}, and with a user: user {address, is_voter, is_trusted_proposer, has_voted, actions {propose (a
+        ranking: the earliest result, see deadlines.propose_from; BASIS's wallets: any time), propose_invalid (as
+        propose, but from the market's own results time, which comes later than the earliest result when outcomes close
+        on their own dates; BASIS's wallets: any time), dispute, finalize_uncontested, vote, veto, finalize_market:
+        {allowed, reason?}}}.
         Key-dependent rules (dispute/veto key) are not checked."""
         market = to_address(market, "market")
         who = self._signer if user is None else to_address(user, "user")
@@ -393,12 +452,12 @@ class MarketResolverModule(BaseModule):
         fns = self._r(r)
         has_proposal = fns.hasProposal(market).call()
         invalid_live = fns.invalidLive(market).call()
+        invalid_held = fns.invalidHeld(market).call()
         dd = s["dd"]
         raw_dispute = self._decode_dispute(market, [
             dd["proposer"], dd["disputer"], dd["vetoer"], dd["original_key"], dd["disputed_key"], dd["veto_key"],
             dd["proposer_bond"], dd["disputer_bond"], dd["veto_bond"], dd["dispute_start_time"]])
         tally_leader = self.decode_key(market, s["tally"]["leader"])
-        voter_count = fns.voterCount().call()
         early_resets = fns.earlyResets(market).call()
         required_bond = fns.requiredBond(market, who or ZERO_ADDRESS).call()
         try:
@@ -408,11 +467,12 @@ class MarketResolverModule(BaseModule):
         user_info = self._user_flags(r, market, s["round"], who) if who else None
 
         start = int(dd["dispute_start_time"])
-        end = int(s["end_time"])
         c = s["c"]
-        deadlines: Dict[str, int] = {
-            "propose_from_creator": end,
-            "propose_from_others": 0 if end == 0 else end + PROPOSE_DELAY,
+        hw = int(c["HOUSE_WINDOW"])
+        deadlines: Dict[str, Any] = {
+            "propose_from": {"house": int(_propose_opens_at(s, None, True, hw)),
+                             "public": int(_propose_opens_at(s, None, False, hw))},
+            "house_window_ends": None if s["end_time"] == 0 else int(max(_results_from_of(s, None), s["end_time"]) + hw),
         }
         if has_proposal and not s["in_dispute"] and is_zero_address(dd["disputer"]):
             deadlines["dispute_until"] = start + c["PROPOSAL_PERIOD"]
@@ -426,13 +486,15 @@ class MarketResolverModule(BaseModule):
         live = not is_zero_address(dd["proposer"])
         status: Dict[str, Any] = {
             "market": market, "resolver": r, "host": s["host"], "now": int(s["now"]),
-            "has_proposal": has_proposal, "invalid_live": invalid_live, "in_dispute": s["in_dispute"],
+            "has_proposal": has_proposal, "invalid_live": invalid_live, "invalid_held": invalid_held,
+            "event_end": int(s["event_end"]), "option_closes": [int(x) for x in s["option_closes"]],
+            "option_closes_set": s["option_closes_set"], "in_dispute": s["in_dispute"],
             "in_veto": s["in_veto"],
             "is_resolved": s["resolved"], "final_outcome": int(final_outcome), "current_round": int(s["round"]),
             "dispute": raw_dispute,
             "tally": {"leader": tally_leader, "leader_count": int(s["tally"]["leader_count"]),
                       "total_votes": int(s["tally"]["total_votes"]), "tie": s["tally"]["tie"]},
-            "voter_count": int(voter_count), "early_resets": int(early_resets), "constants": c,
+            "voter_count": int(s["voter_count"]), "early_resets": int(early_resets), "constants": c,
             "required_bond": required_bond,
             "dispute_bond": _dispute_bond_for(dd["proposer_bond"], c, bool(user_info and user_info["is_trusted_proposer"])) if live else None,
             "veto_bond": _veto_bond_for(dd["proposer_bond"], c) if live else None,
@@ -443,8 +505,8 @@ class MarketResolverModule(BaseModule):
                 return {"allowed": False, "reason": reason} if reason else {"allowed": True}
 
             trusted = user_info["is_trusted_proposer"]
-            propose = self._check_propose(s, who, None, trusted)
-            propose_invalid = self._check_propose(s, who, KEY_INVALID, trusted)
+            propose = self._check_propose(s, who, None, trusted, None)
+            propose_invalid = self._check_propose(s, who, KEY_INVALID, trusted, [])
             rule = None
             if (propose is None or propose_invalid is None) and self._proposal_rule_refusal(s, market, who, trusted):
                 rule = RULES_RULE
@@ -488,6 +550,8 @@ class MarketResolverModule(BaseModule):
         c = self._read_constants(resolver)
         now = self.web3.eth.get_block("latest")["timestamp"]
         leader, leader_count, total_votes, tie = fns.tallies(market, round_).call()
+        voter_count = fns.voterCount().call()
+        times = self._host_times(host, market)
         if md is not None:
             resolved = md[8]
         else:
@@ -501,6 +565,8 @@ class MarketResolverModule(BaseModule):
             "resolved": resolved,
             "creator": md[1] if md is not None else ZERO_ADDRESS,
             "end_time": md[6] if md is not None else 0,
+            **times,
+            "voter_count": voter_count,
             "main": md[2] if md is not None else ZERO_ADDRESS,
             "dd": {
                 "proposer": dd[0], "disputer": dd[1], "vetoer": dd[2],
@@ -513,6 +579,26 @@ class MarketResolverModule(BaseModule):
             "now": now,
         }
 
+    def _host_times(self, host: str, market: str) -> Dict[str, Any]:
+        """The host's times of a market: its results time, each outcome's close and whether some close early. A host
+        without the views (an older ranked host) reads as "none", as the resolver itself falls back to ``end_time``."""
+        if is_zero_address(host):
+            return {"event_end": 0, "option_closes": [], "option_closes_set": False}
+        h = self._contract(host, "TrancheMarket").functions
+        try:
+            event_end = h.eventEnd(market).call()
+        except Exception:  # noqa: BLE001
+            event_end = 0
+        try:
+            closes = list(h.optionCloses(market).call())
+        except Exception:  # noqa: BLE001
+            closes = []
+        try:
+            closes_set = bool(h.optionClosesSet(market).call())
+        except Exception:  # noqa: BLE001
+            closes_set = False
+        return {"event_end": event_end, "option_closes": closes, "option_closes_set": closes_set}
+
 
     @staticmethod
     def _check_market(s: Dict[str, Any]) -> Optional[str]:
@@ -524,15 +610,18 @@ class MarketResolverModule(BaseModule):
             return "Already resolved"
         return None
 
-    def _check_propose(self, s: Dict[str, Any], me: str, key: Optional[str], trusted: bool) -> Optional[str]:
-        """``key``: the key to propose, None for any ranking. A dated market takes proposals from end_time (its creator)
-        or end_time + 15 min (everyone else); a trusted proposer may propose INVALID before that."""
+    def _check_propose(self, s: Dict[str, Any], me: str, key: Optional[str], trusted: bool,
+                       picks: Optional[Sequence[int]]) -> Optional[str]:
+        """``key``: the key to propose, None for any ranking (``picks`` None: the earliest result). A dated market takes
+        a proposal of ``picks`` from a public wallet (the creator included) from its results time
+        (``_results_from_of``): at once while betting is still open (before end_time), else HOUSE_WINDOW later. BASIS's
+        wallets (``trusted``) may propose any result at any time (owner's ruling 2026-12-11), so ``key`` no longer
+        changes the answer. Open-ended: any time."""
         m = self._check_market(s)
         if m:
             return m
-        early_invalid = trusted and key is not None and _eq(key, KEY_INVALID)
-        if (s["end_time"] != 0 and not early_invalid
-                and s["now"] < s["end_time"] + (0 if _eq(s["creator"], me) else PROPOSE_DELAY)):
+        if (s["end_time"] != 0 and not trusted
+                and s["now"] < _propose_opens_at(s, picks, False, int(s["c"]["HOUSE_WINDOW"]))):
             return "Too early to propose"
         if not is_zero_address(s["dd"]["proposer"]):
             return "Already proposed"
@@ -604,7 +693,15 @@ class MarketResolverModule(BaseModule):
         return None
 
     @staticmethod
-    def _check_veto(s: Dict[str, Any], me: str, key: Optional[str]) -> Optional[str]:
+    def _vote_has_winner(s: Dict[str, Any]) -> bool:
+        """The vote of the current round has a winner: a quorum and no tie for the lead."""
+        return s["tally"]["total_votes"] >= s["c"]["MIN_QUORUM"] and not s["tally"]["tie"]
+
+    @classmethod
+    def _check_veto(cls, s: Dict[str, Any], me: str, key: Optional[str]) -> Optional[str]:
+        """``key``: the result the veto names (None: any). With a winner in the vote a veto names any result but that
+        winner ('Cannot veto to the vote winner'); with none it needs a third result, neither the proposal nor the
+        dispute's ('Veto needs a third result'). EARLY follows the same rule."""
         dd = s["dd"]
         if is_zero_address(s["host"]):
             return "Not a ranked market"
@@ -618,14 +715,16 @@ class MarketResolverModule(BaseModule):
             return "Veto only allowed once"
         if not is_zero_address(dd["vetoer"]):
             return "Already vetoed"
-        if key is not None and _eq(dd["disputed_key"], key):
-            return "Cant veto propose dispute outcome"
         if s["now"] < dd["dispute_start_time"] + s["c"]["DISPUTE_PERIOD"]:
             return "Veto window not started yet"
+        if key is not None:
+            if not cls._vote_has_winner(s):
+                if _eq(key, dd["original_key"]) or _eq(key, dd["disputed_key"]):
+                    return "Veto needs a third result"
+            elif _eq(key, s["tally"]["leader"]):
+                return "Cannot veto to the vote winner"
         if _eq(me, dd["proposer"]) or _eq(me, dd["disputer"]):
             return "Party to the dispute cannot veto"
-        if key is not None and _eq(key, dd["original_key"]):
-            return "Cannot veto back to the proposal"
         return None
 
     @staticmethod
@@ -642,16 +741,28 @@ class MarketResolverModule(BaseModule):
         start = s["dd"]["dispute_start_time"]
         c, tally = s["c"], s["tally"]
         fast_early = (_eq(tally["leader"], KEY_EARLY) and not tally["tie"] and tally["total_votes"] >= c["MIN_QUORUM"]
-                      and t >= start + c["EARLY_FAST_PERIOD"])
+                      and tally["leader_count"] * 2 > s["voter_count"] and t >= start + c["EARLY_FAST_PERIOD"])
         if not fast_early and t < start + c["DISPUTE_PERIOD"] + c["VETO_PERIOD"]:
             return "Wait more"
         return None
 
     @staticmethod
-    def _fail(rule: Optional[str], action: str) -> None:
+    def _fail(rule: Optional[str], action: str, detail: Optional[str] = None) -> None:
         if not rule:
             return
-        raise ValidationError(rule, f"{action}: {_FAIL_MESSAGES.get(rule, rule)}.")
+        raise ValidationError(rule, f"{action}: {detail or _FAIL_MESSAGES.get(rule, rule)}.")
+
+    @staticmethod
+    def _too_early(s: Dict[str, Any], picks: Optional[Sequence[int]]) -> str:
+        """The message of a 'Too early to propose' for ``picks`` (when it opens for this wallet: only public wallets
+        wait)."""
+        hw = int(s["c"]["HOUSE_WINDOW"])
+        at = _propose_opens_at(s, picks, False, hw)
+        house = at > _results_from_of(s, picks)
+        what = "this result" if picks else ("INVALID" if picks is not None else "a result")
+        return (f"Too early to propose: {what} can be proposed from {at} (chain time {s['now']})"
+                + (f"; once betting has closed, the first {round(hw / 60)} minutes after the result is due are for BASIS "
+                   "to propose" if house else ""))
 
     def check_ranking(self, market: str, ranking: Sequence[int], tie_mask: int = 0) -> None:
         """Validate a ranking against the market (client-side rules, then the host's own check).
@@ -692,11 +803,16 @@ class MarketResolverModule(BaseModule):
 
     def propose(self, market: str, ranking: Sequence[int], tie_mask: int = 0) -> Dict[str, Any]:
         """Propose a result. ``ranking`` lists the finish order of the top-K slots (ties included per ``tie_mask``);
-        ``[]`` proposes INVALID. Bond: ``get_required_bond(market)`` in ``BOND_TOKEN``, approved exactly. The creator
-        may propose from ``endTime``, anyone else 15 minutes later; open-ended markets any time. A
-        trusted proposer may propose INVALID (``[]``) on a dated market before that, for a cancelled event or a broken
-        question; it runs the normal dispute and vote steps. Every market takes no bets while a proposal is live.
-        When the resolver has its optional proposal rule on, a wallet the rule refuses gets
+        ``[]`` proposes INVALID. Bond: ``get_required_bond(market)`` in ``BOND_TOKEN``, approved exactly. A dated market
+        takes a result from its results time (``event_end`` when set, else the latest betting close among the outcomes
+        it names, else ``end_time``): while betting is still open anyone may propose from then, at once (the proposal
+        stops the bets); once betting has closed, the first ``HOUSE_WINDOW`` after the results time (or ``end_time``,
+        whichever is later) is for BASIS, then every wallet may propose, the creator included
+        (``get_status(market)["deadlines"]["propose_from"]``). Open-ended markets: any time. BASIS's wallets
+        (``is_trusted_proposer``) may propose any result on a dated market at any time: INVALID for a cancelled event or
+        a broken question, the real result once it is known early. It runs the normal dispute and vote steps, so a dated
+        market can stop taking bets, or be resolved, before its end_time. Every market takes no bets while a proposal is
+        live. When the resolver has its optional proposal rule on, a wallet the rule refuses gets
         ``ValidationError('Rules: not qualified')`` before any bond is approved (trusted proposers skip the rule).
         ``bond_posted`` comes from the ``Proposal`` event."""
         market = to_address(market, "market")
@@ -704,10 +820,11 @@ class MarketResolverModule(BaseModule):
         key = ranking_key(ranking, tie_mask)
         picks = _picks(ranking)
         s = self._snapshot(market)
-        self._pre_ranked(s, market, picks, tie_mask)
+        self._pre_ranked(s, market, picks, tie_mask, "propose")
         fns = self._r(s["resolver"])
         trusted = fns.trustedProposer(me).call()
-        self._fail(self._check_propose(s, me, key, trusted), "propose")
+        early = self._check_propose(s, me, key, trusted, picks)
+        self._fail(early, "propose", self._too_early(s, picks) if early == "Too early to propose" else None)
         refused = self._proposal_rule_refusal(s, market, me, trusted)
         if refused:
             raise ValidationError(RULES_RULE, f"propose: {refused}.")
@@ -725,10 +842,11 @@ class MarketResolverModule(BaseModule):
 
     def dispute(self, market: str, ranking: Sequence[int], tie_mask: int = 0) -> Dict[str, Any]:
         """Dispute the live proposal with another result (``[]`` = INVALID). Within PROPOSAL_PERIOD of the proposal,
-        not by the proposer, key must differ. Bond: ``get_dispute_bond``, approved exactly. ``bond_posted`` comes from
-        the ``DisputeStarted`` event. Risk: a losing dispute loses the bond to the winner and insurance. ``ranking`` must
-        be a list/tuple (anything else, None included, is ``ValidationError('ranking')`` before any read): EARLY is
-        ``dispute_early``."""
+        not by the proposer, key must differ. Any valid result may be named, also an outcome whose own close has not
+        passed: name one only when it is decided; if the proposal simply came too soon, use ``dispute_early``. Bond:
+        ``get_dispute_bond``, approved exactly. ``bond_posted`` comes from the ``DisputeStarted`` event. Risk: a losing
+        dispute loses the bond to the winner and insurance. ``ranking`` must be a list/tuple (anything else, None
+        included, is ``ValidationError('ranking')`` before any read): EARLY is ``dispute_early``."""
         return self._do_dispute(market, False, ranking, tie_mask)
 
     def dispute_early(self, market: str) -> Dict[str, Any]:
@@ -745,7 +863,7 @@ class MarketResolverModule(BaseModule):
         key = KEY_EARLY if early else ranking_key(ranking, tie_mask)
         picks = None if early else _picks(ranking)
         s = self._snapshot(market)
-        self._pre_ranked(s, market, picks, tie_mask)
+        self._pre_ranked(s, market, picks, tie_mask, "dispute")
         self._fail(self._check_dispute(s, me, key), "dispute")
         fns = self._r(s["resolver"])
         bond = _dispute_bond_for(s["dd"]["proposer_bond"], s["c"], fns.trustedProposer(me).call())
@@ -761,8 +879,8 @@ class MarketResolverModule(BaseModule):
 
     def vote(self, market: str, ranking: Sequence[int], tie_mask: int = 0) -> Dict[str, Any]:
         """Panel vote (``[]`` = INVALID). Authorized voters only, one vote per round, within DISPUTE_PERIOD of the
-        dispute. The key is computed (and the picks checked) before anything is read or sent.
-        ``round`` comes from the ``Vote`` event."""
+        dispute. Any valid result may be named, also an outcome whose own close has not passed. The key is computed (and
+        the picks checked) before anything is read or sent. ``round`` comes from the ``Vote`` event."""
         market = to_address(market, "market")
         key = ranking_key(ranking, tie_mask)
         picks = _picks(ranking)
@@ -783,7 +901,7 @@ class MarketResolverModule(BaseModule):
         """``picks`` None = EARLY."""
         me = self._account
         s = self._snapshot(market)
-        self._pre_ranked(s, market, picks, tie_mask)
+        self._pre_ranked(s, market, picks, tie_mask, "vote")
         flags = self._user_flags(s["resolver"], market, s["round"], me)
         self._fail(self._check_vote(s, flags["is_voter"], flags["has_voted"]), "vote")
         return s
@@ -803,17 +921,21 @@ class MarketResolverModule(BaseModule):
         return pair_amount_of(self.client.mains.get(s["main"]))
 
     def veto(self, market: str, ranking: Sequence[int], tie_mask: int = 0) -> Dict[str, Any]:
-        """Veto toward another result (``[]`` = INVALID; EARLY is not allowed). From disputeStartTime +
-        DISPUTE_PERIOD, once, not by the proposer or disputer, key neither the proposal's nor the dispute's. Bond:
-        ``get_veto_bond``, approved exactly. After a veto only BASIS resolves the market. ``bond_posted`` comes from the
-        ``Vetoed`` event. Risk: a losing veto loses its whole bond to insurance. A winning veto gets its bond back plus
-        a quarter of the other two bonds, capped at 2x its own."""
+        """Veto the panel's result toward another one (``[]`` = INVALID; EARLY: ``veto_early``). From disputeStartTime +
+        DISPUTE_PERIOD, once, not by the proposer or the disputer. When the vote has a winner (a quorum and no tie) the
+        veto names any result but that winner ('Cannot veto to the vote winner'), the proposal and the dispute's result
+        included; with no winner it needs a third result, neither of those two ('Veto needs a third result'). An outcome
+        whose own close has not passed may be named too.
+        Bond: ``get_veto_bond``, approved exactly. After a veto only BASIS resolves the market. ``bond_posted`` comes from
+        the ``Vetoed`` event. Risk: a losing veto loses its whole bond to insurance. A winning veto that named the
+        proposal or the dispute's result pays that side its bond plus half the losing bond and the vetoer theirs plus a
+        quarter; any other winning veto earns a quarter of the losing bonds."""
         market = to_address(market, "market")
         me = self._account
         key = ranking_key(ranking, tie_mask)
         picks = _picks(ranking)
         s = self._snapshot(market)
-        self._pre_ranked(s, market, picks, tie_mask)
+        self._pre_ranked(s, market, picks, tie_mask, "veto")
         self._fail(self._check_veto(s, me, key), "veto")
         bond = _veto_bond_for(s["dd"]["proposer_bond"], s["c"])
         self._post_bond(s, bond)
@@ -823,11 +945,29 @@ class MarketResolverModule(BaseModule):
         return {**tx, "key": _hex32(ev["proposedKey"]) if ev else key, "bond": bond_of(bond),
                 "bond_posted": bond_of(ev["bond"]) if ev else None}
 
-    def _pre_ranked(self, s: Dict[str, Any], market: str, picks: Optional[list], tie_mask: int) -> None:
-        """The first two rules of every ranked action: a ranked market, then a legal ranking (None / ``[]`` skip the
-        second)."""
+    def veto_early(self, market: str) -> Dict[str, Any]:
+        """Veto the panel's result toward EARLY: the result is not in yet. The same rules as ``veto`` (EARLY may be named
+        when it lost the vote; with no winner in the vote it must be a third result). Bond: ``get_veto_bond``, approved
+        exactly. BASIS then rules; an EARLY ruling opens the market for another round."""
+        market = to_address(market, "market")
+        me = self._account
+        s = self._snapshot(market)
+        self._pre_ranked(s, market, None, 0, "veto")
+        self._fail(self._check_veto(s, me, KEY_EARLY), "veto")
+        bond = _veto_bond_for(s["dd"]["proposer_bond"], s["c"])
+        self._post_bond(s, bond)
+        bond_of = self._bond_of(s)
+        tx = self._send(self._r(s["resolver"]).vetoRankedEarly(market), "MarketResolver")
+        ev = self._market_event(tx, s["resolver"], "Vetoed", market, ["bond_posted"])
+        return {**tx, "key": _hex32(ev["proposedKey"]) if ev else KEY_EARLY, "bond": bond_of(bond),
+                "bond_posted": bond_of(ev["bond"]) if ev else None}
+
+    def _pre_ranked(self, s: Dict[str, Any], market: str, picks: Optional[list], tie_mask: int, action: str) -> None:
+        """The first rules of every ranked action, in the contract's order: a ranked market, then a legal ranking
+        (None / ``[]`` skip it). No outcome is refused for its own close here: once a proposal is live, a dispute, a
+        vote and a veto may name any valid result (owner's ruling 2026-12-12)."""
         if is_zero_address(s["host"]):
-            self._fail("Not a ranked market", "resolver")
+            self._fail("Not a ranked market", action)
         if picks:
             self.check_ranking(market, picks, tie_mask)
 

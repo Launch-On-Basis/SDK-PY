@@ -54,7 +54,7 @@ class PrivateMarketsModule(MarketsBase):
         name: str,
         symbol: str,
         outcomes: Sequence[str],
-        end_time: int,
+        end_time: Optional[int] = None,
         tranche_bp: Optional[Sequence[int]] = None,
         main: Optional[str] = None,
         frozen: bool = False,
@@ -63,11 +63,20 @@ class PrivateMarketsModule(MarketsBase):
         description: Optional[str] = None,
         approval: Optional[Dict[str, Any]] = None,
         private_event: bool = False,
+        *,
+        open_ended: Optional[bool] = None,
+        event_end: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Create a private market. ``private_event``: invite-only bettors; uses the private-event seed floor (see
+        """Create a private market. Say when betting closes (``end_time``, the event's start is best) or pass
+        ``open_ended=True`` for a question with no date (betting then runs until the first panel vote); optionally
+        when the result is due (``event_end``: panel votes open then; ``RESULT_ANY_TIME`` = any time; see the public
+        host's create_market). Answers never close on their own dates here (no ``option_closes``).
+        The arguments up to ``approval`` are the public host's, in its order; ``private_event`` follows ``approval`` as
+        before, and ``open_ended`` and ``event_end`` are keyword-only.
+        ``private_event``: invite-only bettors; uses the private-event seed floor (see
         ``get_min_seed``); not bound by the approval. BASIS approves each new market:
         with gating on, an approval is requested from ``client.api.approve_market`` (market_type "private") unless
-        ``approval`` is passed, verified locally, and its approved strings are sent verbatim. ``seed``: int = raw pair
+        ``approval`` is passed, verified locally, and its approved values are sent verbatim. ``seed``: int = raw pair
         asset, str/float/Decimal = human; default the floor (may be 0 where the floor is 0). frozen=True needs
         presale_tokens > 0 (at most (2^256 - 1) / 1e18, 'presaleTokens'); the main's pair must be active ('pair not
         active') and, with a seed above 0, its trading open ('Trading is not enabled') and its pair asset not paused by
@@ -81,6 +90,7 @@ class PrivateMarketsModule(MarketsBase):
             to_bool(private_event, "privateEvent", False), name=name, symbol=symbol, outcomes=outcomes,
             end_time=end_time, tranche_bp=tranche_bp,
             main=main, frozen=frozen, presale_tokens=presale_tokens, seed=seed, description=description, approval=approval,
+            open_ended=open_ended, event_end=event_end,
         )
 
     def create_market_with_metadata(
@@ -88,7 +98,7 @@ class PrivateMarketsModule(MarketsBase):
         name: str,
         symbol: str,
         outcomes: Sequence[str],
-        end_time: int,
+        end_time: Optional[int] = None,
         tranche_bp: Optional[Sequence[int]] = None,
         main: Optional[str] = None,
         frozen: bool = False,
@@ -98,6 +108,8 @@ class PrivateMarketsModule(MarketsBase):
         approval: Optional[Dict[str, Any]] = None,
         private_event: bool = False,
         *,
+        open_ended: Optional[bool] = None,
+        event_end: Optional[int] = None,
         image_url: Optional[str] = None,
         image_file: Optional[Any] = None,
         website: Optional[str] = None,
@@ -105,9 +117,9 @@ class PrivateMarketsModule(MarketsBase):
         twitterx: Optional[str] = None,
         outcome_art: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """``create_market`` (the same arguments, in the same order), then upload the image (``image_url`` or
-        ``image_file``, checked first) and register the metadata; the metadata arguments are keyword-only, as on the
-        public host. ``outcome_art``: {<outcome label>: <picture id>} from the site's library, checked (and looked up
+        """``create_market`` (the same arguments, in the same order; ``open_ended`` and ``event_end`` keyword-only), then
+        upload the image (``image_url`` or ``image_file``, checked first) and register the metadata; the metadata
+        arguments are keyword-only, as on the public host. ``outcome_art``: {<outcome label>: <picture id>} from the site's library, checked (and looked up
         there) before the approval request and the tx, and set once. A failed upload after the tx never raises (see
         'upload_error'; finish with ``retry_market_metadata``). Returns the create result plus {'image_url', 'metadata',
         'upload_error'}."""
@@ -115,7 +127,7 @@ class PrivateMarketsModule(MarketsBase):
             to_bool(private_event, "privateEvent", False), image_url=image_url, image_file=image_file, website=website,
             telegram=telegram, twitterx=twitterx, outcome_art=outcome_art, name=name, symbol=symbol, outcomes=outcomes,
             end_time=end_time, tranche_bp=tranche_bp, main=main, frozen=frozen, presale_tokens=presale_tokens, seed=seed,
-            description=description, approval=approval,
+            description=description, approval=approval, open_ended=open_ended, event_end=event_end,
         )
 
     def _min_seed_units(self, private_event: bool) -> int:
@@ -127,7 +139,7 @@ class PrivateMarketsModule(MarketsBase):
 
     def _send_create(self, c: Dict[str, Any]) -> Dict[str, Any]:
         p = (
-            c["name"], c["symbol"], c["end_time"], list(c["outcomes"]), list(c["tranche_bp"]),
+            c["name"], c["symbol"], c["end_time"], c["event_end"], list(c["outcomes"]), list(c["tranche_bp"]),
             Web3.to_checksum_address(c["main"]), c["private_event"], c["frozen"], c["presale_tokens"], c["seed"],
         )
         sig = c["signature"]
@@ -138,23 +150,26 @@ class PrivateMarketsModule(MarketsBase):
     def _precheck_buy_host(self, market: str, md: Dict[str, Any], buyer: str,
                            closed: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
         """As on chain: invite-only markets need the bettor invited (checked first), then a dated market closes at
-        end_time and an open-ended one at the first vote. A proposal plays no part here: the panel resolves."""
+        end_time, and every market (dated ones too) at its first panel vote. A proposal plays no part here: the panel
+        resolves."""
         can_buy = self.can_user_buy(market, buyer) if md["is_private"] else True
-        first_vote = self.get_first_vote_time(market) if md["end_time"] == 0 else 0
+        first_vote = self.get_first_vote_time(market)
         if not can_buy:
             return {"reason": "not invited", "message": f"Market {market} is invite-only and {buyer} is not on its buyer list."}
         if closed:
             return closed
         if first_vote != 0:
-            return {"reason": "voting started", "message": f"Voting has started on open-ended market {market}: betting is closed."}
+            return {"reason": "voting started",
+                    "message": f"Voting has started on market {market}: betting is closed (listed shares can still be bought)."}
         return None
 
 
     def vote(self, market: str, ranking: Sequence[int], tie_mask: int = 0) -> Dict[str, Any]:
         """Cast your ranked vote: ``ranking`` lists outcomes in finish order (every outcome in a slot below K = the
         number of payout slices, ties included); ``tie_mask`` bit i ties entry i with entry i-1. An empty ranking votes
-        INVALID. Voters only, once, after ``end_time`` (open-ended: any time after creation). Checked first, before any
-        read: ``ranking`` a list/tuple ('ranking') of whole numbers 0-255 ('rankingEntry', nothing truncated), and with
+        INVALID. Voters only, once, from the market's results time (``event_end`` when set, else ``end_time``;
+        open-ended: any time after creation). The first vote closes betting, on dated markets too. Checked first, before
+        any read: ``ranking`` a list/tuple ('ranking') of whole numbers 0-255 ('rankingEntry', nothing truncated), and with
         picks ``tie_mask`` a uint256 int ('tieMask'; an empty ranking ignores it).
         Returns the tx plus {'key' (``RankedVote``; KEY_INVALID for an empty ranking; None when the event is missing)}."""
         market = to_address(market, "market")
@@ -173,7 +188,7 @@ class PrivateMarketsModule(MarketsBase):
             raise ValidationError("already voted", f"{voter} has already voted on market {market}.")
         if md["resolved"]:
             raise ValidationError("market resolved", f"Market {market} is already resolved.")
-        start = md["creation_time"] if md["end_time"] == 0 else md["end_time"]
+        start = self._votes_from(market, md)
         if now < start:
             raise ValidationError("voting not open", f"Voting opens at {start} (chain time {now}).")
         if len(ranking) == 0:
@@ -425,7 +440,9 @@ class PrivateMarketsModule(MarketsBase):
         sits on: ``client.api.get_wallet_roles(wallet)["privateMarkets"]``. Returns {'market', 'creator', 'voters': [{'voter', 'is_creator', 'key', 'voted', 'invalid',
         'ranking', 'tie_mask'}], 'voted_count', 'first_vote_time', 'voting_window', 'voting_ends_at' (0 before the
         first vote), 'voting_over' (chain time >= voting_ends_at: finalize is open unless the tally needs the
-        creator's tie-break), 'resolved', 'final_key'}."""
+        creator's tie-break), 'votes_from' (when panel votes open: the results time, ``event_end`` when set, else
+        ``end_time``; the creation on an open-ended market), 'voting_open' (panel votes are open now, from votes_from
+        until the market resolves), 'resolved', 'final_key'}."""
         market = to_address(market, "market")
         md = self._require_market(market)
         voters = self.get_voters(market)
@@ -434,13 +451,24 @@ class PrivateMarketsModule(MarketsBase):
         final_key = self.get_final_key(market)
         now = self._chain_time()
         panel = [{"voter": v, "is_creator": _eq(v, md["creator"]), **self.get_voter_key(market, v)} for v in voters]
+        votes_from = self._votes_from(market, md)
         ends = 0 if first == 0 else first + window
         return {
             "market": market, "creator": md["creator"], "voters": panel,
             "voted_count": sum(1 for v in panel if v["voted"]),
             "first_vote_time": first, "voting_window": window, "voting_ends_at": ends,
-            "voting_over": first != 0 and now >= ends, "resolved": md["resolved"], "final_key": final_key,
+            "voting_over": first != 0 and now >= ends,
+            "votes_from": votes_from, "voting_open": not md["resolved"] and now >= votes_from,
+            "resolved": md["resolved"], "final_key": final_key,
         }
+
+    def _votes_from(self, market: str, md: Dict[str, Any]) -> int:
+        """When panel votes open on ``market``: ``event_end`` when set, else ``end_time``; the creation on an open-ended
+        market."""
+        if md["end_time"] == 0:
+            return md["creation_time"]
+        event_end = self._phost.functions.eventEnd(market).call()
+        return event_end if event_end != 0 else md["end_time"]
 
     def get_voting_window(self) -> int:
         """Minimum voting time in seconds (15 min): finalize opens this long after the first vote."""

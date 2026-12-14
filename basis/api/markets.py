@@ -6,6 +6,7 @@ Every route takes an API key or a SIWE session. Sorted lists page with ``page`` 
 to a page start, a multiple of ``limit``); histories with ``cursor``.
 Responses are the API's JSON (camelCase keys); the TypedDicts below describe them. TypeScript SDK: src/api/markets.ts."""
 
+import json
 import math
 import re
 import time
@@ -14,6 +15,7 @@ from typing import Any, Dict, List, Literal, Optional, TypedDict, Union
 import requests
 
 from ..core.errors import BasisError, ValidationError
+from ..core.market_approval import RESULT_ANY_TIME, canonical_market_times
 from ..core.units import MAX_SAFE_FLOAT_INT, check_text, to_address, to_bool, to_uint
 from .core import DEFAULT_API_AI_TIMEOUT_MS, MAX_TIMEOUT_MS, ApiCore, BasisApiError, check_timeout_ms, seg
 from .types import E18, Pagination, RawAmount, UsdE18, UsdSource
@@ -215,7 +217,8 @@ class Order(TypedDict, total=False):
     per share x 1e18, not the odds (0 = fill at the live share price, ``marketPriced``); ``createdAt`` / ``updatedAt``
     ISO 8601. ``fillable``: ACTIVE and fillable now. ``unfillableReason``: why an ACTIVE order is not: ``resolved``
     (the market), ``above_price`` (priced above the live book price), ``paused`` (its host), ``invalid_proposed``
-    (public host: INVALID is proposed or backed by a vote); None otherwise."""
+    (INVALID is proposed or backed by a vote), ``market_priced_closed`` (follows the live price and betting on its
+    answer has closed: cancel it or list it again with a price); None otherwise."""
 
     id: str
     orderId: int
@@ -233,7 +236,7 @@ class Order(TypedDict, total=False):
     priceScale: str
     status: OrderStatus
     fillable: bool
-    unfillableReason: Optional[Literal["resolved", "above_price", "paused", "invalid_proposed"]]
+    unfillableReason: Optional[Literal["resolved", "above_price", "paused", "invalid_proposed", "market_priced_closed"]]
     main: Optional[str]
     pairAsset: Optional[str]
     pairDecimals: Optional[int]
@@ -252,7 +255,11 @@ class MarketOrderBook(TypedDict, total=False):
     """``view="book"``: fillable orders grouped by outcome and price, cheapest first (pass ``levels[].orderIds`` to
     ``client.order_book.buy_orders``). ``paused``: a market host is paused, its orders are left out of ``levels``
     (none fill until it is unpaused). ``invalidProposed``: public host, INVALID is proposed or backed by a vote, so no listing
-    fills until that is settled (left out of ``levels``)."""
+    fills until that is settled (left out of ``levels``). ``buyOffers``: waiting bids grouped by outcome and price, highest
+    price first per outcome (``outcomeId``, ``host``, ``pricePerShare``, ``amount``, ``offers``, ``offerIds``).
+    ``againstOffers``: bets against grouped by the answers they pay on and price (``host``, ``against``, ``outcomes``,
+    ``price``, ``units``, ``offers``, ``bundleIds``). ``offersTruncated``: more than 2,000 offers, the rest are left out
+    (filter by ``outcomeId``)."""
 
     marketToken: str
     main: Optional[str]
@@ -263,6 +270,9 @@ class MarketOrderBook(TypedDict, total=False):
     truncated: bool
     paused: bool
     invalidProposed: bool
+    buyOffers: List[Dict[str, Any]]
+    againstOffers: List[Dict[str, Any]]
+    offersTruncated: bool
     note: str
 
 
@@ -476,6 +486,26 @@ def _end_time(end_time: Any) -> int:
     v = 0 if end_time is None else to_uint(end_time, "endTime")
     if v > MAX_SAFE_FLOAT_INT:
         raise ValidationError("endTime", f"endTime must be unix seconds (at most {MAX_SAFE_FLOAT_INT}), got {v}.")
+    return v
+
+
+def _js_text(v: Any) -> str:
+    """A JSON value as JS ``String(v)`` spells it (the echo checks of ``approve_market`` compare that): an int as its
+    digits, a whole float without ``.0``, True / False / None as true / false / null."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if v is None:
+        return "null"
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def _seconds_number(v: int, field: str) -> int:
+    """A unix-seconds value as the route takes it (a JSON number): at most 2^53 - 1, else ``ValidationError(field)``.
+    TS: ``secondsNumber``."""
+    if v > MAX_SAFE_FLOAT_INT:
+        raise ValidationError(field, f"{field} must be unix seconds (at most {MAX_SAFE_FLOAT_INT}), got {v}.")
     return v
 
 
@@ -981,6 +1011,8 @@ class MarketsApi(ApiCore):
         seed_amount: Optional[int] = None,
         private_event: Optional[bool] = None,
         end_time: Optional[int] = None,
+        event_end: Optional[int] = None,
+        option_closes: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
         """Ask BASIS to approve a market for the authenticated wallet. Key or session.
 
@@ -992,13 +1024,20 @@ class MarketsApi(ApiCore):
         float above 2^53 has lost precision and is refused: pass an int), ``private_event`` True or False
         (``ValidationError("privateEvent")``). None is absent.
 
-        ``end_time`` (unix seconds, 0 = open-ended, the default) is always sent: the route requires it and signs it into
-        ``content_hash``, so it must equal the ``end_time`` given to ``create_market``. The answer's ``signed`` carries it.
-        It must be a whole number (``ValidationError("endTime")`` otherwise), and ``outcomes`` a list
-        (``ValidationError("outcomes")``), both before any request.
+        ``end_time`` (unix seconds, 0 = open-ended, the default), ``event_end`` (when the result is due: 0 = at the close,
+        the default; ``RESULT_ANY_TIME`` (1) = any time) and ``option_closes`` (each answer's own close, public markets
+        only; [] = none, the default) are always sent: the route requires them and signs them into ``content_hash``, so
+        they must equal what ``create_market`` sends (it sends the signed values). They go in the one canonical form: an
+        ``event_end`` equal to ``end_time`` as 0, one already past (this machine's clock) as 1; ``option_closes`` entries
+        equal to ``end_time`` as 0, a list of only 0s as []. An ``event_end`` without an ``end_time`` is
+        ``ValidationError("eventEnd")``; per-answer closes on a private market, or without an ``end_time``,
+        ``ValidationError("optionCloses")``. The answer's ``signed`` carries the three: an echo that differs from what
+        was sent is ``ValidationError("Invalid approval")``; a field it does not echo is the sent value. Each must be a
+        whole number (``ValidationError("endTime" / "eventEnd" / "optionCloses")`` otherwise), and ``outcomes`` a list
+        (``ValidationError("outcomes")``), all before any request.
 
         Approved: ``{'approved': True, 'decision': 'approve', 'market_type',
-        'signed': {'name','symbol','outcomes','endTime'},
+        'signed': {'name','symbol','outcomes','endTime','eventEnd','optionCloses'},
         'signature', 'deadline' (int, unix seconds), 'content_hash', 'verifying_contract', 'signer', 'chain_id',
         'host', 'escalated', 'model'}``; pass ``signed``, ``deadline`` and ``signature`` unchanged to ``create_market``
         on ``verifying_contract`` (= ``host``), from this wallet. A rejection (HTTP 200) is returned as
@@ -1019,8 +1058,21 @@ class MarketsApi(ApiCore):
             check_text(o, "outcomes")
         seed = None if seed_amount is None else to_uint(seed_amount, "seedAmount")
         private = None if private_event is None else to_bool(private_event, "privateEvent")
+        end = _end_time(end_time)
+        times = canonical_market_times(end, event_end, option_closes, "private" if market_type == "private" else "public")
+        if times["event_end"] != 0 and end == 0:
+            raise ValidationError("eventEnd", "event_end needs a dated market: an open-ended market (end_time 0) sends "
+                                              "event_end 0.")
+        if times["option_closes"] and end == 0:
+            raise ValidationError("optionCloses", "option_closes needs a dated market: an open-ended market (end_time 0) "
+                                                  "sends [].")
+        ev = times["event_end"]
+        if RESULT_ANY_TIME < ev <= int(time.time()):
+            ev = RESULT_ANY_TIME
+        sent_closes = [_seconds_number(c, "optionCloses") for c in times["option_closes"]]
         body: Dict[str, Any] = {"marketType": market_type, "name": name, "symbol": symbol,
-                                "outcomes": checked_outcomes, "endTime": _end_time(end_time)}
+                                "outcomes": checked_outcomes, "endTime": end,
+                                "eventEnd": _seconds_number(ev, "eventEnd"), "optionCloses": sent_closes}
         if description is not None:
             body["description"] = description
         if main:
@@ -1045,6 +1097,15 @@ class MarketsApi(ApiCore):
                 "cached": data.get("cached"),
             }
         signed = data.get("signed") or {}
+        echo_ev, echo_closes, echo_end = signed.get("eventEnd"), signed.get("optionCloses"), signed.get("endTime")
+        if echo_ev is not None and _js_text(echo_ev) != _js_text(body["eventEnd"]):
+            raise ValidationError("Invalid approval", f"The approval signs eventEnd {echo_ev}, but {body['eventEnd']} was sent.")
+        if echo_closes is not None and (not isinstance(echo_closes, list) or len(echo_closes) != len(sent_closes)
+                                        or any(_js_text(c) != _js_text(sent_closes[i]) for i, c in enumerate(echo_closes))):
+            raise ValidationError("Invalid approval", f"The approval signs optionCloses {json.dumps(echo_closes)}, but "
+                                                      f"[{', '.join(str(c) for c in sent_closes)}] was sent.")
+        if echo_end is not None and _js_text(echo_end) != _js_text(end):
+            raise ValidationError("Invalid approval", f"The approval signs endTime {echo_end}, but {end} was sent.")
         chain_id = data.get("chainId")
         return {
             "approved": True,
@@ -1054,7 +1115,9 @@ class MarketsApi(ApiCore):
                 "name": str(signed.get("name")),
                 "symbol": str(signed.get("symbol")),
                 "outcomes": [str(o) for o in (signed.get("outcomes") or [])],
-                **({"endTime": signed["endTime"]} if signed.get("endTime") is not None else {}),
+                "endTime": echo_end if echo_end is not None else end,
+                "eventEnd": body["eventEnd"],
+                "optionCloses": list(sent_closes),
             },
             "signature": data.get("signature"),
             "deadline": int(data.get("deadline")),

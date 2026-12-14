@@ -20,12 +20,26 @@ snake_case keys:
 - bet input: token, amount, route ('direct' | 'cross' | 'hop'), path
 - bet quote: shares, min_shares, net_token, tokens, min_tokens, route, converted_token, converted_amount, fee_bps, host
 - min bet input: min_input, min_tokens, min_bet, precision_floor, fee_bps
+- times (``get_times``): end_time (0 = open-ended), event_end (when the result is due, as set at creation: 0 = when
+  betting closes; a value at or before the creation, the canonical 1, means any time), option_closes (each outcome's
+  betting close: its own close, else end_time; all 0 on an open-ended market), result_any_time (the result can come in
+  any time before the close: the first proposal, or first panel vote, closes betting), results_from (from when a result
+  of the whole market may come in: event_end if set, else end_time; 0 = any time, open-ended)
+- potential payout (``potential_payout``): shares_after (shares of the outcome after the purchase, raw 18 dec), low and
+  high ({token_payout, pair_payout}: winner-takes-all low = high; a podium: the other paid places taken by the biggest
+  outcomes / by the cheapest)
 - redeem plan: fraction_bps, slices, entitlement, pay_now, expected_out, min_out, recommended_slices,
   suggested_fraction, host
 - market live (``get_market_live``): market, host, kind, main, pair_asset, market_name, creator, creation_time,
   end_time, resolved, status, final_outcome, is_private, paused, frozen, num_outcomes, sizes, outcomes (outcome dicts
-  plus odds_e18), general_pot, total_odds_weight, pot, pot_value (Amount), token_sell_value (Amount),
-  final_ranking, final_winners_mask (public, else None), final_key (private, else None)
+  plus odds_e18; closed: betting on it has closed (its own close or the market's, a proposal, the result, or (private)
+  the first panel vote; a closed outcome still trades on the order book); ceiling: the highest price a listed share of
+  it can be bought at now, in the book's unit, pair asset per share x 1e18: the pool's live price while open, 99% of the
+  most one share can be paid once closed, 0 while nothing can fill), general_pot, total_odds_weight, pot, pot_value
+  (Amount), token_sell_value (Amount), final_ranking, final_winners_mask (public, else None), final_key (private, else
+  None), event_end, option_closes, result_any_time (see times), book_open (the order book trades now: fills, sales into
+  buy offers; not while paused, resolved, or a void is possible), sets_open (sets trade now: a public, dated market
+  past end_time, book open, at most 150 outcomes)
 - redeemable (``get_redeemable``): market, host, kind, user, resolved, status, token_payout, pair_payout (Amount),
   quote (redemption quote or None), skipped (``get_redeemables`` only: 'unknown host' / 'unknown market', else None)
 """
@@ -40,11 +54,13 @@ from ..core.errors import NotDeployedError, ValidationError
 from ..core.cross_hop import check_cross_hop, route_token_of
 from ..core.loans import quote_hop_within_caps
 from ..core.mains import pair_amount
+from ..core.multicall import multicall
 from ..core.ranking import OUTCOME_INVALID, OUTCOME_UNRESOLVED, whole_number
 from ..core.revert import classify_error, is_revert_named, zero_unless_rpc
 from ..core.units import BPS, Amount, min_with_slippage, to_address, to_uint
 
 HOST_MAX_SLICES = 25
+MAX_SET_OUTCOMES = 150
 
 _MARKET_DATA_FIELDS = (
     "market_token", "creator", "ecosystem", "usdc", "market_name", "creation_time", "end_time", "final_outcome",
@@ -367,23 +383,110 @@ class MarketReaderModule(BaseModule):
         final_key = (_bytes32_hex(self._contract(h, "TrancheMarketPrivate").functions.finalKey(market).call())
                      if ctx["kind"] == "private" else None)
         info = self.client.mains.get(ctx["main"])
+        times = self.times_of(ctx)
+        book_open = host_c.functions.bookOpen(market).call()
+        block_time = self.web3.eth.get_block("latest")["timestamp"]
         pot = d["general_pot"] + sum(o["total_cost"] for o in outcomes)
         total = sum(o["odds_weight"] for o in outcomes)
         sizes = self._sizes_of(h, ctx["main"], len(outcomes), False)
         pot_raw = self._reader.functions.valueInUsdb(h, market, pot).call()
         token_raw = self._reader.functions.valueInUsdb(h, market, 10 ** 18).call()
+        ceilings = multicall(self.client, [(host_c.functions.bookCeiling(market, o["outcome_id"]), "TrancheMarket")
+                                           for o in outcomes])
         fo = int(d["final_outcome"])
+        sets_open = (ctx["kind"] == "public" and bool(book_open) and d["end_time"] != 0 and block_time >= d["end_time"]
+                     and len(outcomes) <= MAX_SET_OUTCOMES)
         return {
             "market": market, "host": h, "kind": ctx["kind"], "main": ctx["main"], "pair_asset": ctx["pair_asset"],
             "market_name": d["market_name"], "creator": d["creator"], "creation_time": d["creation_time"],
             "end_time": d["end_time"], "resolved": d["resolved"], "status": _status_of(d["resolved"], fo),
             "final_outcome": fo, "is_private": d["is_private"], "paused": paused, "frozen": frozen,
             "num_outcomes": len(outcomes), "sizes": sizes,
-            "outcomes": [{**o, "odds_e18": 0 if total == 0 else o["odds_weight"] * 10 ** 18 // total} for o in outcomes],
+            "outcomes": [{**o, "odds_e18": 0 if total == 0 else o["odds_weight"] * 10 ** 18 // total,
+                          "ceiling": ceilings[i][0], "closed": bool(ceilings[i][1])} for i, o in enumerate(outcomes)],
             "general_pot": d["general_pot"], "total_odds_weight": d["total_odds_weight"],
             "pot": pot, "pot_value": pair_amount(pot_raw, info), "token_sell_value": pair_amount(token_raw, info),
             "final_ranking": final_ranking, "final_winners_mask": final_winners_mask, "final_key": final_key,
+            "event_end": times["event_end"], "option_closes": times["option_closes"],
+            "result_any_time": times["result_any_time"], "book_open": bool(book_open), "sets_open": sets_open,
         }
+
+    def get_times(self, market: str, host: Optional[str] = None) -> Dict[str, Any]:
+        """A market's two times and each outcome's betting close: ``end_time`` (0 = open-ended), ``event_end`` (when the
+        result is due; 0 = at the close), ``option_closes`` (each outcome's own close, else ``end_time``; all 0 when
+        open-ended), ``result_any_time`` (the result can come in any time before the close: an ``event_end`` at or
+        before the creation) and ``results_from`` (``event_end`` if set, else ``end_time``). Host detected when
+        omitted."""
+        market = to_address(market, "market")
+        return self.times_of(self.market_context(market, host))
+
+    def times_of(self, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """``get_times`` of a resolved market context (``market_context``)."""
+        c = self._contract(ctx["host"], "TrancheMarket").functions
+        event_end = c.eventEnd(ctx["market"]).call()
+        closes = list(c.optionCloses(ctx["market"]).call())
+        end_time = ctx["data"]["end_time"]
+        return {
+            "end_time": end_time,
+            "event_end": event_end,
+            "option_closes": closes,
+            "result_any_time": end_time != 0 and event_end != 0 and event_end <= ctx["data"]["creation_time"],
+            "results_from": 0 if end_time == 0 else (event_end if event_end != 0 else end_time),
+        }
+
+    def potential_payout(self, market: str, outcome: int, amount: Optional[int] = None,
+                         order_ids: Optional[Sequence[Union[int, float]]] = None, user: Optional[str] = None,
+                         host: Optional[str] = None) -> Dict[str, Any]:
+        """What ``user``'s whole position on ``outcome`` is paid if it finishes first, after a purchase of ``amount``
+        (raw pair asset, sweeping ``order_ids`` first, the rest at the pool while betting on it is open; 0 or None = the
+        position as it is): ``shares_after``, and ``low`` / ``high`` ({token_payout, pair_payout}: market tokens and
+        what they sell for now). Winner-takes-all: low = high. A podium: a range for first place alone (a tie, or a
+        lower place, pays less). All zero on a resolved or unknown market. ``user`` defaults to the signer, else 0x0.
+        Pass a real amount, never a "max". Checked before any read: ``outcome`` 0-255 ('outcome'), ``amount`` a whole
+        number ('amount'), ``order_ids`` a list/tuple ('orderIds') of whole numbers ('orderId')."""
+        market = to_address(market, "market")
+        pick = self._outcome_arg(outcome)
+        raw = 0 if amount is None else to_uint(amount, "amount")
+        ids_in = [] if order_ids is None else order_ids
+        if not isinstance(ids_in, (list, tuple)):
+            raise ValidationError("orderIds", "orderIds must be an array of order ids.")
+        ids = [to_uint(i, "orderId") for i in ids_in]
+        who = self._quoter if user is None else to_address(user, "user")
+        ctx = self.market_context(market, host)
+        shares_after, low_tokens, high_tokens, low_pair, high_pair = self._reader.functions.potentialPayout(
+            ctx["host"], market, pick, raw, ids, who).call()
+        info = self.client.mains.get(ctx["main"])
+        return {
+            "shares_after": shares_after,
+            "low": {"token_payout": low_tokens, "pair_payout": pair_amount(low_pair, info)},
+            "high": {"token_payout": high_tokens, "pair_payout": pair_amount(high_pair, info)},
+        }
+
+    def close_reason(self, ctx: Dict[str, Any], outcome: int) -> Optional[Dict[str, str]]:
+        """Why betting on ``outcome`` is closed now, or None when it is open (the host's ``buy`` order: resolved, its
+        own close or the market's, a private market's first vote, a live proposal on a public market), as
+        {'reason' ('market resolved' | 'Betting closed' | 'Outcome proposed'), 'message'}. Reads the clock, not the
+        book. ``ctx``: a market context (``market_context``)."""
+        d = ctx["data"]
+        if d["resolved"]:
+            return {"reason": "market resolved", "message": f"Market {ctx['market']} is resolved: betting is over."}
+        times = self.times_of(ctx)
+        now = self.web3.eth.get_block("latest")["timestamp"]
+        closes = times["option_closes"]
+        close = closes[outcome] if 0 <= outcome < len(closes) else d["end_time"]
+        if d["end_time"] != 0 and close != 0 and now + 1 >= close:
+            return {"reason": "Betting closed", "message": f"Betting on outcome {outcome} closed at {close} (chain time {now})."}
+        if ctx["kind"] == "private":
+            first = self._contract(ctx["host"], "TrancheMarketPrivate").functions.firstVoteTime(ctx["market"]).call()
+            if first != 0:
+                return {"reason": "Betting closed", "message": f"Voting has started on market {ctx['market']}: betting is closed."}
+            return None
+        resolver = self._contract(ctx["host"], "TrancheMarket").functions.marketResolver(ctx["market"]).call()
+        if (not is_zero_address(resolver)
+                and self._contract(resolver, "MarketResolver").functions.hasProposal(ctx["market"]).call()):
+            return {"reason": "Outcome proposed",
+                    "message": f"A result has been proposed for market {ctx['market']}: no bets while the proposal is live."}
+        return None
 
     def get_redeemable(self, market: str, user: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
         """What ``user`` (default the signer) can redeem on ``market`` now: the tokens owed, their one-shot value and,
@@ -551,10 +654,19 @@ class MarketReaderModule(BaseModule):
         fee_bps = self.client.taxes.get_tax_rate(market, who)
         min_bet = self._min_bet_of(ctx)
         if shares == 0:
+            closed = None
+            if _is_int(outcome):
+                try:
+                    closed = self.close_reason(ctx, int(outcome))
+                except Exception:  # noqa: BLE001
+                    closed = None
+            if closed:
+                raise ValidationError(closed["reason"],
+                                      f"{closed['message']} Listed shares of it can still be bought on the order book.")
             self._refuse_paused_pair(ctx, "bet")
             raise ValidationError(
                 "quote",
-                f"No shares for this bet (market resolved, outcome {outcome} out of range, or the input does not convert).",
+                f"No shares for this bet (outcome {outcome} out of range, or the input does not convert).",
             )
 
         tokens = step1["amount"] if _eq(step1["token"], market) else self._gross_of(net_token, fee_bps)
@@ -573,18 +685,24 @@ class MarketReaderModule(BaseModule):
             "fee_bps": fee_bps, "host": ctx["host"],
         }
 
-    def min_bet_input(self, host: Optional[str], market: str, input_token: str, bettor: Optional[str] = None) -> Dict[str, Any]:
-        """The smallest bet ``bettor`` can place in ``input_token`` (raw input units, 1% margin): the input must
-        convert to at least ``min_bet`` and clear the precision floor (a smaller bet reverts without a reason).
-        ``host`` may be None (detected). ``bettor`` defaults to the signer, else 0x0. Raises
-        'quote' when the market or the input cannot be priced ('pair not active' when that is because the market's main
+    def min_bet_input(self, host: Optional[str], market: str, input_token: str, bettor: Optional[str] = None,
+                      outcome: Optional[int] = None) -> Dict[str, Any]:
+        """The smallest bet ``bettor`` can place in ``input_token`` on ``outcome`` (raw input units, 1% margin): the
+        input must convert to at least ``min_bet`` and clear the precision floor (a smaller bet reverts without a
+        reason). ``host`` may be None (detected). ``bettor`` defaults to the signer, else 0x0. ``outcome`` (0-255): the
+        outcome the probes are priced on; None: outcome 0, or when it takes no bets the first outcome still taking bets
+        by the clock. A closed outcome takes no bet: its close reason is raised ('Betting closed', 'Outcome proposed',
+        'market resolved'). Raises 'quote' when the market or the input cannot be priced ('pair not active' when that is because the market's main
         is on a paused pair), and 'above cap' when an outside hop on the input's route cannot take a probe of it right
         now (its message says when waiting about 12 seconds clears it, or to send less); an RPC failure of a probe is
         ``BasisRpcError``, never 'quote'."""
         market = to_address(market, "market")
         input_token = to_address(input_token, "inputToken")
         who = self._quoter if bettor is None else to_address(bettor, "bettor")
+        if outcome is not None:
+            self._outcome_arg(outcome)
         ctx = self.market_context(market, host)
+        probe_outcome = 0 if outcome is None else int(outcome)
         min_bet = self._min_bet_of(ctx)
         fee_bps = self.client.taxes.get_tax_rate(market, who)
 
@@ -607,24 +725,43 @@ class MarketReaderModule(BaseModule):
 
         def tokens_for(x: int) -> int:
             s1 = self.quote_bet_input(input_token, x, ctx["pair_asset"], ctx["main"], market_token=market, bettor=who)
-            net = self.quote_shares(ctx["host"], market, 0, s1["token"], s1["amount"], who)["net_token"]
+            net = self.quote_shares(ctx["host"], market, probe_outcome, s1["token"], s1["amount"], who)["net_token"]
             return self._gross_of(net, fee_bps)
 
         decimals = int(self.client.mains.token_meta(input_token)["decimals"])
-        x = 10 ** decimals
-        got = 0
-        for _ in range(4):
-            if got != 0:
-                break
+
+        def probe() -> tuple:
+            x = 10 ** decimals
+            got = 0
+            for _ in range(4):
+                if got != 0:
+                    break
+                try:
+                    got = tokens_for(x)
+                except Exception as e:  # noqa: BLE001
+                    if isinstance(e, ValidationError) and e.rule == "above cap":
+                        raise
+                    got = zero_unless_rpc(e, None, "quoteBetInput")
+                if got == 0:
+                    x *= 1000
+            return x, got
+
+        x, got = probe()
+        if got == 0 and outcome is None:
             try:
-                got = tokens_for(x)
-            except Exception as e:  # noqa: BLE001
-                if isinstance(e, ValidationError) and e.rule == "above cap":
-                    raise
-                got = zero_unless_rpc(e, None, "quoteBetInput")
-            if got == 0:
-                x *= 1000
+                first_open = self._first_open_outcome(ctx)
+            except Exception:  # noqa: BLE001
+                first_open = probe_outcome
+            if first_open != probe_outcome:
+                probe_outcome = first_open
+                x, got = probe()
         if got == 0:
+            try:
+                closed = self.close_reason(ctx, probe_outcome)
+            except Exception:  # noqa: BLE001
+                closed = None
+            if closed:
+                raise ValidationError(closed["reason"], closed["message"])
             self._refuse_paused_pair(ctx, "bet")
             raise ValidationError("quote", f"{input_token} does not convert into market {market}.")
         for _ in range(3):
@@ -740,6 +877,15 @@ class MarketReaderModule(BaseModule):
             "suggested_fraction": suggested_fraction, "host": ctx["host"],
         }
 
+
+    def _first_open_outcome(self, ctx: Dict[str, Any]) -> int:
+        """The first outcome whose betting close (its own, else end_time) is still ahead of the clock; 0 when none is or
+        open-ended."""
+        if ctx["data"]["end_time"] == 0:
+            return 0
+        times = self.times_of(ctx)
+        now = self.web3.eth.get_block("latest")["timestamp"]
+        return next((i for i, c in enumerate(times["option_closes"]) if c == 0 or now + 1 < c), 0)
 
     @staticmethod
     def _outcome_arg(o: Any) -> int:

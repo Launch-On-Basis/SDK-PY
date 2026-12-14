@@ -3,14 +3,15 @@ Checked here the way the market host checks it, so a bad approval is caught befo
 spent. TypeScript SDK: src/core/marketApproval.ts.
 
 Approval dicts (``api.approve_market``) use snake_case keys: an approved one is
-``{'approved': True, 'decision': 'approve', 'market_type', 'signed': {'name','symbol','outcomes','endTime'}, 'signature',
+``{'approved': True, 'decision': 'approve', 'market_type', 'signed': {'name','symbol','outcomes','endTime','eventEnd',
+'optionCloses'}, 'signature',
 'deadline' (int, unix seconds), 'content_hash', 'verifying_contract', 'signer', + optional 'chain_id', 'host'
 (the host to call ``create_market`` on), 'escalated', 'model'}``; a rejection ``{'approved': False, 'decision': 'reject',
 'category'?, 'reason'?, ...}``. A route error (400/401/413/429/500/503) raises BasisApiError with its ``code``.
 """
 
 import re
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from eth_abi import encode as abi_encode
 from eth_account import Account
@@ -18,7 +19,9 @@ from eth_account.messages import encode_typed_data
 from web3 import Web3
 
 from .errors import ValidationError
-from .units import check_text, to_address
+from .units import check_text, to_address, to_uint
+
+RESULT_ANY_TIME = 1
 
 MARKET_APPROVAL_DOMAIN = {"name": "BASIS Markets", "version": "1"}
 
@@ -47,12 +50,30 @@ def _kind_of(v: Any) -> str:
     return {str: "string", bool: "boolean", int: "number", float: "number"}.get(type(v), "object")
 
 
-def market_content_hash(name: str, symbol: str, outcomes: Sequence[str], end_time: Optional[int] = 0) -> str:
-    """The approval's ``contentHash`` of a market, as the host computes it.
+def _seconds_list(v: Any, field: str) -> List[int]:
+    """A list of unix-seconds values (``field``): a list/tuple of whole numbers (:func:`to_uint`), else
+    ``ValidationError(field)``. None: []."""
+    if v is None:
+        return []
+    if not isinstance(v, (list, tuple)):
+        raise ValidationError(field, f"{field} must be an array of unix seconds ([] for none), got {_kind_of(v)}.")
+    return [to_uint(c, field) for c in v]
+
+
+def market_content_hash(name: str, symbol: str, outcomes: Sequence[str], end_time: Optional[int] = 0,
+                        event_end: Optional[int] = 0, option_closes: Optional[Sequence[int]] = None) -> str:
+    """The approval's ``contentHash`` of a market, as the host computes it:
+    ``content5 = keccak256(abi.encode(keccak(name), keccak(symbol), keccak(concat(keccak(option_i))), endTime, eventEnd))``,
+    and with per-answer closes (public host) ``keccak256(abi.encode(content5, keccak256(abi.encodePacked(optionCloses))))``.
+    The private host always signs ``content5`` (pass no ``option_closes``, or []).
+    The values are hashed exactly as given: ``0`` and ``end_time`` in ``option_closes`` (or ``event_end`` equal to
+    ``end_time``) mean the same market on chain but hash differently. ``create_market`` and ``approve_market`` send the
+    one canonical form (:func:`canonical_market_times`).
     ``name`` and ``symbol`` must be str and ``outcomes`` a list/tuple of str (anything else is ``ValidationError``
     'name' / 'symbol' / 'outcomes', never converted to text). They are hashed as UTF-8, so each must be well-formed
-    text: a lone surrogate is refused with the same rules (:func:`check_text`). ``end_time`` None: 0. Same rules and
-    messages in TS. Returns lowercase 0x-hex."""
+    text: a lone surrogate is refused with the same rules (:func:`check_text`). The times are whole numbers of seconds
+    (``ValidationError`` 'endTime' / 'eventEnd' / 'optionCloses'); None: 0 / []. Same rules and messages in TS. Returns
+    lowercase 0x-hex."""
     for v, field in ((name, "name"), (symbol, "symbol")):
         if not isinstance(v, str):
             raise ValidationError(field, f"{field} must be a string, got {_kind_of(v)}.")
@@ -63,11 +84,40 @@ def market_content_hash(name: str, symbol: str, outcomes: Sequence[str], end_tim
     check_text(symbol, "symbol")
     for o in outcomes:
         check_text(o, "outcomes")
-    if end_time is None:
-        end_time = 0
+    end = 0 if end_time is None else to_uint(end_time, "endTime")
+    ev = 0 if event_end is None else to_uint(event_end, "eventEnd")
+    closes = _seconds_list(option_closes, "optionCloses")
     options_hash = bytes(Web3.keccak(b"".join(_h(o) for o in outcomes)))
-    return "0x" + bytes(Web3.keccak(abi_encode(["bytes32", "bytes32", "bytes32", "uint256"],
-                                               [_h(name), _h(symbol), options_hash, end_time]))).hex()
+    content5 = bytes(Web3.keccak(abi_encode(["bytes32", "bytes32", "bytes32", "uint256", "uint256"],
+                                            [_h(name), _h(symbol), options_hash, end, ev])))
+    if not closes:
+        return "0x" + content5.hex()
+    closes_hash = bytes(Web3.keccak(b"".join(c.to_bytes(32, "big") for c in closes)))
+    return "0x" + bytes(Web3.keccak(abi_encode(["bytes32", "bytes32"], [content5, closes_hash]))).hex()
+
+
+def canonical_market_times(end_time: int, event_end: Optional[int], option_closes: Optional[Sequence[int]],
+                           market_type: str = "public") -> Dict[str, Any]:
+    """The canonical form of a market's times (the signed hash is over the values as sent, so one market must have one
+    spelling): ``event_end`` equal to ``end_time`` becomes 0; ``option_closes`` entries equal to ``end_time`` become 0,
+    and a list of only 0s becomes []. A private market takes no per-answer closes (a list with one is
+    ``ValidationError('optionCloses')``). Nothing else is changed or checked here (an ``event_end`` on an open-ended
+    market is the create's refusal). Whole numbers only (``ValidationError`` 'endTime' / 'eventEnd' /
+    'optionCloses'). Returns {'end_time', 'event_end', 'option_closes'}: when betting closes (0 = open-ended), when the
+    result is due (0 = when betting closes; ``RESULT_ANY_TIME`` (1) = any time; a later time = from then), and [] when no
+    answer closes early, else one per answer, 0 = with the market (never ``end_time`` itself). Same rules in TS
+    (``canonicalMarketTimes``)."""
+    end = to_uint(end_time, "endTime")
+    ev = 0 if event_end is None else to_uint(event_end, "eventEnd")
+    if end != 0 and ev == end:
+        ev = 0
+    closes = [0 if end != 0 and c == end else c for c in _seconds_list(option_closes, "optionCloses")]
+    if all(c == 0 for c in closes):
+        closes = []
+    if market_type == "private" and closes:
+        raise ValidationError("optionCloses", "Answers cannot close on their own dates on a private market: send "
+                                              "option_closes [] (or leave it out).")
+    return {"end_time": end, "event_end": ev, "option_closes": closes}
 
 
 def verify_market_approval(
@@ -82,11 +132,16 @@ def verify_market_approval(
     expected_signer: str,
     content_hash: Optional[str] = None,
     end_time: Optional[int] = 0,
+    event_end: Optional[int] = 0,
+    option_closes: Optional[Sequence[int]] = None,
 ) -> str:
     """Check a market approval locally, the way the host will: a well-formed EIP-712 signature by ``expected_signer``
-    (the signer the host accepts: read it from the host), for this host, creator, market strings and deadline.
+    (the signer the host accepts: read it from the host), for this host, creator, market strings, times (``end_time``,
+    ``event_end``, ``option_closes``, hashed as given: pass the values that go on chain) and deadline.
     ``content_hash`` (the gateway's, when it sent one) must match the local hash.
-    ``end_time``: the market's close time sent to ``createMarket`` (default 0, open-ended; None too).
+    ``end_time``: when betting closes, as sent to ``createMarket`` (default 0, open-ended; None too). ``event_end``:
+    when the result is due, as sent (default 0, at the close; None too). ``option_closes``: each answer's own close, as
+    sent (default [], none; None too); the private host takes none.
     Returns the recovered signer (checksummed); raises ``ValidationError('Invalid approval', ...)`` on any mismatch
     (a string that is not well-formed text: rule 'name' / 'symbol' / 'outcomes', as ``market_content_hash``).
     Does not check expiry or single use. ``host``, ``creator`` and ``expected_signer`` are strict addresses
@@ -94,12 +149,12 @@ def verify_market_approval(
     host = to_address(host, "host")
     creator = to_address(creator, "creator")
     expected_signer = to_address(expected_signer, "expectedSigner")
-    local_hash = market_content_hash(name, symbol, outcomes, end_time)
+    local_hash = market_content_hash(name, symbol, outcomes, end_time, event_end, option_closes)
     if content_hash and content_hash.lower() != local_hash.lower():
         raise ValidationError(
             "Invalid approval",
-            f"The approval's contentHash {content_hash} does not match the name/symbol/outcomes/endTime being sent ({local_hash}): "
-            "submit the signed strings unchanged.",
+            f"The approval's contentHash {content_hash} does not match the name/symbol/outcomes/times being sent ({local_hash}): "
+            "submit the signed values unchanged.",
         )
     if isinstance(signature, (bytes, bytearray)):
         sig = bytes(signature)
@@ -147,4 +202,5 @@ def verify_market_approval(
     return recovered
 
 
-__all__ = ["MARKET_APPROVAL_DOMAIN", "MARKET_APPROVAL_TYPES", "market_content_hash", "verify_market_approval"]
+__all__ = ["MARKET_APPROVAL_DOMAIN", "MARKET_APPROVAL_TYPES", "RESULT_ANY_TIME", "canonical_market_times", "market_content_hash",
+           "verify_market_approval"]

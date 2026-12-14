@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "basis-sdk"
-version = "0.2.0b1"
+version = "0.3.0b1"
 description = "Basis DeFi SDK: trade, lend, stake, predict, and build on Robinhood Chain"
 authors = [
   { name = "Basis Protocol" }

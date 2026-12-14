@@ -1,20 +1,25 @@
 """The P2P order book of both prediction-market hosts (TypeScript SDK: src/modules/OrderBook.ts).
 
-Sellers list shares at a price in the market's pair asset (locked, not escrowed); buyers fill at or below the live share
-price (``get_share_price``) and pay in that pair asset. Every write syncs to ``/api/v1/sync``, which decodes the order
-events.
+Sellers list shares at a price in the market's pair asset (locked, not escrowed); buyers fill at or below the book's
+price cap (``get_share_price``) and pay in that pair asset, plus their fee: the buyer pays the fee, always, and a seller
+receives the whole price. Buyers can also leave buy offers (their money locked in the host) for holders to sell into.
+Every write syncs to ``/api/v1/sync``, which decodes the order events.
 
 A host is given as ``host="public"`` (``addresses.tranche``), ``"private"`` (``addresses.tranchePrivate``) or a host
 address; omit it to detect it (cached per market).
 
 Amounts: shares and pair-asset budgets take an int (raw) or a human str / float / Decimal (shares 18 decimals, budgets
 the pair asset's decimals), like the rest of the SDK. A fill (``OrderFilled``) is a dict: order_id, seller, outcome_id,
-amount (shares, raw 18 decimals), cost (base price), buyer_paid, seller_net (``Amount``s in the market's pair asset).
+amount (shares, raw 18 decimals), cost (the base price, before the fee), buyer_paid (the price plus the buyer's fee),
+seller_net (the price, plus any part of the buyer's fee the seller earned back) (``Amount``s in the market's pair asset).
+A buy offer (``get_buy_offers``) is a dict: offer_id, market, host, host_kind, buyer, outcome_id, amount (shares still
+wanted, raw 18 decimals), price_per_share (pair asset per share x 1e18), price (a decimal string), active (still taking
+sales), escrow (the money still locked, raw pair asset: the price of what is left, plus the buyer's fee), refundable
+(money its buyer can take back now with ``cancel_buy_offer``: an open offer, or a done one whose refund was refused).
 Write results: shares stay raw ints (as every read reports them); pair-asset and market-token figures are ``Amount``s.
 """
 
-import re
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from web3 import Web3
@@ -25,6 +30,8 @@ from ..core.errors import ValidationError
 from ..core.amounts import AmountOf, amount_of
 from ..core.events import add_missing_event_warning
 from ..core.loans import is_asset_paused, pair_asset_paused
+from ..core.market_book import PRICE_MAX, PRICE_MIN, PRICE_ONE, parse_book_price  # noqa: F401
+from ..core.multicall import multicall
 from ..core.ranking import whole_number
 from ..core.revert import BasisContractError, rpc_error_kind
 from ..core.units import (Amount, format_units, max_with_slippage, opt_uint, parse_amount, to_address, to_amount, to_bool,
@@ -33,13 +40,11 @@ from ..core.units import (Amount, format_units, max_with_slippage, opt_uint, par
 HumanAmount = Union[int, str, float, Decimal]
 
 
-PRICE_ONE = 10 ** 18
-PRICE_MIN = PRICE_ONE // 1000
-PRICE_MAX = PRICE_ONE * 1_000_000
 READ_BATCH = 50
 AMM_DUST = 255
-
-_DECIMAL = re.compile(r"\d*\.?\d+", re.ASCII)
+MAX_SWEEP_ORDERS = 25
+_ESCROW_HEADROOM_BPS = 100
+REPRICE_PASSED_REASONS = ("inactive", "order too small", "changed meanwhile")
 
 
 def _eq(a: str, b: str) -> bool:
@@ -70,28 +75,27 @@ def _seller_blocked(orders: Sequence[Dict[str, Any]], symbol: str, more: Optiona
         f"transfers to that wallet). Pick other orders.{extra}")
 
 
-def parse_book_price(v: Union[int, str, float, Decimal]) -> int:
-    """Book price (pair asset per share) -> 1e18-scaled int, validated: 0 (market price) or 0.001 to 1,000,000.
-    int = already scaled by 1e18; str / float / Decimal = a decimal like 1.25."""
-    if isinstance(v, bool):
-        raise ValidationError("pricePerShare", f"pricePerShare must be a decimal like 0.42 (or a 1e18-scaled int), got {v}.")
-    if isinstance(v, int):
-        raw = v
-    else:
-        s = str(v).strip(" \t\n\r\f\v")
-        if not _DECIMAL.fullmatch(s):
-            raise ValidationError("pricePerShare", f"pricePerShare must be a decimal like 0.42 (or a 1e18-scaled int), got {v}.")
-        try:
-            raw = int((Decimal(s) * PRICE_ONE).to_integral_value(rounding=ROUND_HALF_UP))
-        except InvalidOperation:
-            raise ValidationError("pricePerShare", f"pricePerShare must be a decimal like 0.42, got {v}.") from None
-    if raw != 0 and (raw < PRICE_MIN or raw > PRICE_MAX):
-        raise ValidationError(
-            "pricePerShare",
-            "Limit price must be 0 (market price) or between 0.001 and 1,000,000 of the pair asset per share, "
-            f"got {format_units(raw, 18)}.",
-        )
-    return raw
+def _buy_offer_of(host: Dict[str, str], market: str, offer_id: int, r: Sequence[Any]) -> Dict[str, Any]:
+    """``marketBuyOffers(market, id)`` as read (buyer, outcome, active, amount, price, escrow) as a buy-offer dict."""
+    buyer, outcome_id, active, amount, price_per_share, escrow = r
+    return {
+        "offer_id": offer_id, "market": market, "host": host["address"], "host_kind": host["kind"], "buyer": buyer,
+        "outcome_id": int(outcome_id), "amount": amount, "price_per_share": price_per_share,
+        "price": format_units(price_per_share, 18), "active": bool(active), "escrow": escrow,
+        "refundable": not is_zero_address(buyer) and (bool(active) or escrow > 0),
+    }
+
+
+def _against_offer_of(host: Dict[str, str], market: str, offer_id: int, r: Sequence[Any], n: int) -> Dict[str, Any]:
+    """An offer against outcomes as read (buyer, active, the outcomes it pays on as bits, units, price, escrow) as a
+    dict; ``n`` outcomes give its outcome list (0: left empty, not needed)."""
+    buyer, active, mask, units, price_per_unit, escrow = r
+    return {
+        "offer_id": offer_id, "market": market, "host": host["address"], "buyer": buyer,
+        "outcomes": [i for i in range(n) if (int(mask) >> i) & 1], "units": units, "price_per_unit": price_per_unit,
+        "price": format_units(price_per_unit, 18), "active": bool(active), "escrow": escrow,
+        "refundable": not is_zero_address(buyer) and (bool(active) or escrow > 0),
+    }
 
 
 class OrderBookModule(BaseModule):
@@ -104,11 +108,15 @@ class OrderBookModule(BaseModule):
 
     def list_order(self, market: str, outcome: int, amount: HumanAmount, price_per_share: Union[int, str, float, Decimal],
                    host: Optional[str] = None) -> Dict[str, Any]:
-        """List ``amount`` shares of ``outcome`` for sale: int = raw (18 decimals), str/float/Decimal = human shares.
-        ``price_per_share``: the pair asset per share, a str/float/Decimal like 1.25, or an int scaled by 1e18. 0 = the
-        live share price at fill time; else 0.001 to 1,000,000. A price above the live share price lists, but fills only
-        once the live price reaches it. Returns {'hash','receipt','result','warnings','order_id' (from ``OrderCreated``;
-        None when the event is missing),'amount','price_per_share'}."""
+        """List ``amount`` shares of ``outcome`` for sale: int = raw (18 decimals), str/float/Decimal = human shares. The
+        buyer pays the fee: you receive the whole price.
+        ``price_per_share``: the pair asset per share, a str/float/Decimal like 1.25, or an int scaled by 1e18. 0 =
+        follow the pool's live price (only while betting on the outcome is open: once it has closed a price is needed,
+        rule 'Price needed', and a market-priced listing stops filling); else 0.001 to 1,000,000. A price above the
+        book's cap lists, but fills only once the cap reaches it. The listing must be worth at least one unit of the
+        market's main (about $1 on a $10,000 pool) at its price (a market-priced one at the live price): rule 'order too
+        small'. Returns {'hash','receipt','result','warnings','order_id' (from ``OrderCreated``; None when the event is
+        missing),'amount','price_per_share'}."""
         market = to_address(market, "market")
         h = self._resolve_host(market, host)
         price = parse_book_price(price_per_share)
@@ -120,6 +128,11 @@ class OrderBookModule(BaseModule):
             raise ValidationError("market resolved", "This market is resolved. Listings are closed.")
         self._check_outcome(h, market, outcome)
         outcome = int(outcome)
+        cap = self._ceiling(h, market, outcome)
+        if price == 0 and cap["closed"]:
+            raise ValidationError("Price needed", f"Betting on outcome {outcome} has closed, so a listing can no longer "
+                                                  "follow the pool price: give a price.")
+        self._check_min_order(md, shares, cap["price"] if price == 0 else price, "listing")
         me = self._account
         c = self._host_contract(h)
         held = c.functions.getUserShares(market, me, outcome).call()
@@ -158,12 +171,14 @@ class OrderBookModule(BaseModule):
     def buy_order(self, market: str, order_id: int, fill: HumanAmount, max_cost: Optional[int] = None,
                   slippage_bps: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
         """Fill ``fill`` shares of one order: int = raw (18 decimals), str/float/Decimal = human. Pays in the market's
-        pair asset (approved to the host). ``max_cost`` (raw pair asset, buyer tax included: a whole number, never 0,
-        ``ValidationError('maxCost')`` before any read) defaults to the quoted ``total_cost_to_buyer`` plus slippage
-        (``slippage_bps``, default the client's trade slippage).
-        On the public host no order fills while INVALID is proposed or backed by a vote (rule ``'Invalid proposed'``).
-        A fill that carries a fee (buyer or seller tax) is refused before the approval while the host cannot take fees
-        (``'convert closed'``) or the market's main is on a paused pair (``'pair not active'``). Every fill is refused
+        pair asset (approved to the host): the price plus your fee (the seller receives the whole price). ``max_cost``
+        (raw pair asset, your fee included: a whole number, never 0, ``ValidationError('maxCost')`` before any read)
+        defaults to the quoted ``total_cost_to_buyer`` plus slippage (``slippage_bps``, default the client's trade
+        slippage). An order fills at its price only at or under the book's cap (``get_share_price``); a market-priced
+        order fills at the pool price while betting on its outcome is open and not at all once it has closed (rule
+        'orderPrice'). On both hosts no order fills while the book is stopped: INVALID proposed or backed by a vote
+        (rule ``'Invalid proposed'``). A fill that carries a fee is refused before the approval while the host cannot
+        take fees (``'convert closed'``) or the market's main is on a paused pair (``'pair not active'``). Every fill is refused
         before the approval while the issuer of the pair asset has paused
         it (``'pair asset paused'``: the fill is paid in it). When the fill's simulation fails because the seller can't
         receive the pair asset right now (the token refuses transfers to that wallet), the rule is ``'sellerBlocked'``.
@@ -184,8 +199,8 @@ class OrderBookModule(BaseModule):
             raise ValidationError("host paused", "Trading is paused on this market host right now.")
         if md["resolved"]:
             raise ValidationError("market resolved", "This market is resolved. Trading is closed.")
-        self._check_invalid_live(h, market)
-        block = self._fill_block(order, me, self._current_price(h, market, order["outcome_id"], md))
+        self._check_book_open(h, market)
+        block = self._fill_block(order, me, self._ceiling(h, market, order["outcome_id"]))
         if block:
             raise block
         if amount == 0 or amount > order["amount"]:
@@ -212,7 +227,7 @@ class OrderBookModule(BaseModule):
                 "insufficient balance",
                 f"Not enough pair asset: the fill costs {quote['total_cost_to_buyer']}, you hold {balance} (raw).",
             )
-        if quote["total_cost_to_buyer"] > quote["net_to_seller"]:
+        if quote["buyer_tax"] > 0 and not self._earn_back_covers(h, market, order["seller"], quote["buyer_tax"]):
             self._check_fee_path(h, market, md)
         self._refuse_paused_pair(md)
 
@@ -235,13 +250,16 @@ class OrderBookModule(BaseModule):
         """Sweep several orders on ``outcome`` with a pair-asset ``budget``: int = raw, str/float/Decimal = human in the
         pair asset's decimals. Orders only by default: the unspent budget stays with the buyer. With ``amm=True`` the
         rest buys the AMM (``inputToken`` = the pair asset; the AMM bet rules of ``check_buy`` apply when the rest is
-        above fill dust, 255 raw: below it no AMM leg runs) and the whole budget is approved. ``min_shares`` (raw, 18
-        decimals, never 0) defaults to the quoted shares (order quotes, + ``estimate_shares_out`` with ``amm``) minus
-        slippage. As on chain, an order the host cannot fill is skipped: another outcome, your own, priced above the live
-        share price, already filled or cancelled. Without ``amm``, when that leaves nothing to fill, the first skipped
-        order's rule is raised (``orderOutcome``, ``ownOrder``, ``orderPrice``). On the public host a sweep that would
-        fill an order is refused while INVALID is proposed or backed by a vote (``'Invalid proposed'``). A sweep whose
-        fills carry a fee (buyer or seller tax) is refused before the approval while the host cannot take fees
+        above fill dust, 255 raw: below it no AMM leg runs, and none once betting on the outcome has closed: the rest
+        then stays with the buyer) and the whole budget is approved. ``min_shares`` (raw, 18 decimals, never 0) defaults
+        to the quoted shares (order quotes, + ``estimate_shares_out`` with ``amm``) minus slippage. As on chain, an order
+        the host cannot fill is skipped: another outcome, your own, priced above the book's cap, market-priced after
+        the close, already filled or cancelled. Without ``amm``, when that leaves nothing to fill, the first skipped
+        order's rule is raised (``orderOutcome``, ``ownOrder``, ``orderPrice``). A sweep with an open order on the
+        outcome is refused while the book is stopped (INVALID proposed or backed by a vote, either host: ``'Invalid
+        proposed'``), before the per-order rules.
+        At most 25 orders per sweep (``'orderIds'``). A sweep whose fills carry a fee is refused before the approval
+        while the host cannot take fees
         (``'convert closed'``) or the market's main is on a paused pair (``'pair not active'``), with or without ``amm``;
         every sweep is refused before the approval while the issuer of the pair asset has paused it (``'pair asset
         paused'``: the budget is paid in it). When the sweep's simulation fails, the sellers of the orders it would fill are checked: orders whose seller can't
@@ -271,6 +289,9 @@ class OrderBookModule(BaseModule):
         ids = [to_uint(o, "orderIds") for o in order_ids]
         if len(set(ids)) != len(ids):
             raise ValidationError("orderIds", "Order ids must not repeat.")
+        if len(ids) > MAX_SWEEP_ORDERS:
+            raise ValidationError("orderIds", f"A sweep takes at most {MAX_SWEEP_ORDERS} orders (one transaction's gas); "
+                                              f"got {len(ids)}. Split it.")
         h = self._resolve_host(market, host)
         me = self._account
         c = self._host_contract(h)
@@ -360,17 +381,19 @@ class OrderBookModule(BaseModule):
         would fill), quoted_shares, quoted_cost, amm_amount, amm_shares, min_shares}, after the balance check. Raises the
         refusals ``buy_orders`` documents."""
         ids = [o["order_id"] for o in orders]
-        price = self._current_price(h, market, outcome, md)
+        cap = self._ceiling(h, market, outcome)
+        if any(o["active"] and o["outcome_id"] == outcome for o in orders):
+            self._check_book_open(h, market)
         remaining = total
         quoted_shares = 0
         skipped: Optional[ValidationError] = None
         fillable: List[Dict[str, Any]] = []
-        fills: List[Dict[str, int]] = []
+        fills: List[Dict[str, Any]] = []
         for o in orders:
             if not o["active"]:
                 continue
             block = (ValidationError("orderOutcome", f"Order {o['order_id']} is on outcome {o['outcome_id']}, not {outcome}.")
-                     if o["outcome_id"] != outcome else self._fill_block(o, me, price))
+                     if o["outcome_id"] != outcome else self._fill_block(o, me, cap))
             if block:
                 skipped = skipped or block
                 continue
@@ -379,18 +402,26 @@ class OrderBookModule(BaseModule):
                 quoted_shares += q["fill"]
                 remaining -= q["total_cost_to_buyer"]
                 fillable.append(o)
-                fills.append({"order_id": o["order_id"], "fill": q["fill"], "buyer_tax": q["buyer_tax"]})
+                fills.append({"order_id": o["order_id"], "seller": o["seller"], "fill": q["fill"],
+                              "buyer_tax": q["buyer_tax"]})
             if remaining == 0:
                 break
-        if quoted_shares > 0:
-            self._check_invalid_live(h, market)
-        if self._fills_carry_fee(h, market, fills, me):
-            self._check_fee_path(h, market, md)
+        fees_by_seller: Dict[str, Dict[str, Any]] = {}
+        for f in fills:
+            if f["buyer_tax"] == 0:
+                continue
+            k = f["seller"].lower()
+            prev = fees_by_seller.get(k, {"fee": 0})["fee"]
+            fees_by_seller[k] = {"seller": f["seller"], "fee": prev + f["buyer_tax"]}
+        for s in fees_by_seller.values():
+            if not self._earn_back_covers(h, market, s["seller"], s["fee"]):
+                self._check_fee_path(h, market, md)
+                break
         if not amm and quoted_shares == 0 and skipped:
             raise skipped
         amm_amount = 0
         amm_shares = 0
-        if amm and remaining > AMM_DUST:
+        if amm and remaining > AMM_DUST and not cap["closed"]:
             markets = self.client.private_markets if h["kind"] == "private" else self.client.prediction_markets
             if not _eq(markets.address, h["address"]):
                 raise ValidationError(
@@ -409,6 +440,9 @@ class OrderBookModule(BaseModule):
             except ValidationError as e:
                 if e.rule != "minBet":
                     raise
+        if amm and cap["closed"] and quoted_shares == 0:
+            raise skipped or ValidationError("Betting closed", f"Betting on outcome {outcome} has closed: only listed shares "
+                                                               "can be bought, and none of these orders fills now.")
         quoted_cost = total - remaining + amm_amount
         mins = self._resolve_min(min_shares, slippage_bps, lambda: quoted_shares, "trade", "minShares")
         balance = self._balance_of(md["usdc"], me)
@@ -446,9 +480,9 @@ class OrderBookModule(BaseModule):
         """One order. An id that was never listed reads as an empty, inactive order.
 
         Keys: order_id, market, host, host_kind, seller, outcome_id, amount (shares still for sale, raw 18 dec),
-        total_amount (listed originally), filled, price_per_share (whole pair-asset units per share x 1e18; 0 = the live
-        share price at fill time), price ("2.5" or "market"), is_market_price, active (not cancelled, not fully
-        filled)."""
+        total_amount (listed originally), filled, price_per_share (whole pair-asset units per share x 1e18; 0 = the
+        pool's live price at fill time, only while betting on the outcome is open), price ("2.5" or "market"),
+        is_market_price, active (not cancelled, not fully filled)."""
         market = to_address(market, "market")
         h = self._resolve_host(market, host)
         return self._read_order(h, market, to_uint(order_id, "orderId"))
@@ -492,8 +526,11 @@ class OrderBookModule(BaseModule):
     def get_buy_order_cost(self, market: str, order_id: int, fill: HumanAmount, buyer: Optional[str] = None,
                            host: Optional[str] = None) -> Dict[str, Amount]:
         """Cost of filling ``fill`` shares (int raw, 18 decimals, or a human str/float/Decimal) of an order, in the
-        market's pair asset, at ``buyer``'s tax rate (default: the signer). {'base_cost','buyer_tax',
-        'total_cost_to_buyer','net_to_seller'} as Amounts."""
+        market's pair asset, with ``buyer``'s fee (default: the signer). On the book the buyer pays the fee, always:
+        {'base_cost' (the fill's base price, before the fee), 'buyer_tax' (the buyer's fee on top of the price),
+        'total_cost_to_buyer' (the price + the buyer's fee: ``buy_order``'s ``max_cost`` is derived from it),
+        'net_to_seller' (the whole price; a seller who minted sets may also earn back part of the buyer's fee)} as
+        Amounts. A plain cost sum: it does not check that the order can fill (``get_buy_order_amounts_out`` does)."""
         market = to_address(market, "market")
         who = self._signer if buyer is None else to_address(buyer, "buyer")
         h = self._resolve_host(market, host)
@@ -505,9 +542,9 @@ class OrderBookModule(BaseModule):
     def get_buy_order_amounts_out(self, market: str, order_id: int, budget: HumanAmount, buyer: Optional[str] = None,
                                   host: Optional[str] = None) -> Dict[str, Any]:
         """Shares a pair-asset ``budget`` (int raw, or a human str/float/Decimal in the pair asset's decimals) fills on
-        one order, at ``buyer``'s tax rate (default: the signer). {'fill' (raw shares; 0 for a filled or cancelled order,
-        for the buyer's own order, for an order priced above the live share price, and when the fill would be worth less
-        than 1 raw unit), 'base_cost', 'buyer_tax', 'total_cost_to_buyer'}."""
+        one order, with ``buyer``'s fee (default: the signer). {'fill' (raw shares; 0 for a filled or cancelled order,
+        for the buyer's own order, for an order priced above the book's cap, and when the fill would be worth less than 1
+        raw unit), 'base_cost', 'buyer_tax', 'total_cost_to_buyer'}."""
         market = to_address(market, "market")
         who = self._signer if buyer is None else to_address(buyer, "buyer")
         h = self._resolve_host(market, host)
@@ -517,15 +554,236 @@ class OrderBookModule(BaseModule):
         return {"fill": q["fill"], "base_cost": amt(q["base_usdc"]), "buyer_tax": amt(q["buyer_tax"]),
                 "total_cost_to_buyer": amt(q["total_cost_to_buyer"])}
 
-    def get_share_price(self, market: str, outcome: int, host: Optional[str] = None) -> int:
-        """The live share price of ``outcome``, in the book's unit: whole pair-asset units per share, scaled by 1e18. An
-        order fills only at or below it, and a market-priced order fills at it. It moves with bets and with the market
-        token's price."""
+    def get_share_price(self, market: str, outcome: int, host: Optional[str] = None) -> Dict[str, Any]:
+        """The book's price cap of ``outcome`` now and whether betting on it has closed: {'price' (whole pair-asset units
+        per share, scaled by 1e18), 'closed'}. An order fills only at or below the cap. While betting is open the cap is
+        the pool's live price (a market-priced order fills at it); once it has closed (its close, a live proposal, a
+        first panel vote, the result), 99% of the most one share can be paid, and market-priced orders no longer fill
+        (a new listing needs a price). It moves with bets and with the market token's price. 0 while nothing can fill
+        (resolved, a possible void, a closed outcome nobody holds)."""
         market = to_address(market, "market")
         h = self._resolve_host(market, host)
-        md = self._market_data(h, market)
+        self._market_data(h, market)
         self._check_outcome(h, market, outcome)
-        return self._current_price(h, market, int(outcome), md)
+        return self._ceiling(h, market, int(outcome))
+
+    def is_book_open(self, market: str, host: Optional[str] = None) -> bool:
+        """Whether the book trades now on ``market``: fills of sell orders and sales into buy offers. False while the host
+        is paused, the market is resolved, or a void is possible (INVALID proposed, or backed by a panel vote). Listing,
+        repricing and cancelling stay open while it is False (not after the result)."""
+        market = to_address(market, "market")
+        h = self._resolve_host(market, host)
+        return bool(self._host_contract(h).functions.bookOpen(market).call())
+
+
+    def place_buy_offer(self, market: str, outcome: int, amount: HumanAmount,
+                        price_per_share: Union[int, str, float, Decimal], host: Optional[str] = None) -> Dict[str, Any]:
+        """Leave a buy offer: ``amount`` shares of ``outcome`` (int raw, 18 decimals, or a human str/float/Decimal) at
+        ``price_per_share`` (pair asset per share: a str/float/Decimal like 0.42, or an int scaled by 1e18; 0.001 to
+        1,000,000, never 0). Locks the price of the shares plus your fee in the market's pair asset (approved to the
+        host, with a little headroom in case your fee rate moves before it lands); holders sell into it at its price,
+        any time before the result, and what it does not use comes back when it is done or cancelled. It fills only
+        while its price is at or under the book's cap (``get_share_price``): above it, it waits. Worth at least one unit
+        of the market's main ('order too small'). Refused before the approval: host paused ('host paused'), unknown or
+        resolved market, outcome out of range ('outcome'), the pair asset's decimals ('pair unit'), the balance
+        ('insufficient balance'), a paused pair asset ('pair asset paused'). Both hosts. Nothing refunds an open offer at
+        the result: cancel it to collect. Returns the tx plus {'offer_id' (``BuyOfferCreated``; None when the event is
+        missing), 'amount' (shares, raw), 'price_per_share' (sent, 1e18 scale), 'escrow' (the money locked, an
+        ``Amount`` in the pair asset: ``BuyOfferCreated.escrow``, the quote when the event is missing)}."""
+        market = to_address(market, "market")
+        price = parse_book_price(price_per_share, False)
+        shares = parse_amount(amount, 18, "amount")
+        if shares == 0:
+            raise ValidationError("amount", "Offer to buy at least some shares (amount must be above 0).")
+        self._outcome_id(outcome)
+        h = self._resolve_host(market, host)
+        me = self._account
+        c = self._host_contract(h)
+        md = self._market_data(h, market)
+        paused = c.functions.paused().call()
+        if paused:
+            raise ValidationError("host paused", "Trading is paused on this market host right now: no new buy offers.")
+        if md["resolved"]:
+            raise ValidationError("market resolved", "This market is resolved. No new buy offers.")
+        self._check_outcome(h, market, outcome)
+        outcome = int(outcome)
+        self._check_pair_unit(md)
+        base = self._check_min_order(md, shares, price, "buy offer")
+        rate = int(self.client.taxes.get_tax_rate(market, me))
+        escrow = base + base * rate // 10_000
+        balance = self._balance_of(md["usdc"], me)
+        if balance < escrow:
+            raise ValidationError("insufficient balance", f"Not enough pair asset: the offer locks {escrow} (the price plus "
+                                                          f"your fee), you hold {balance} (raw).")
+        self._refuse_paused_pair(md)
+        with_headroom = escrow + base * _ESCROW_HEADROOM_BPS // 10_000
+        self._ensure_allowance(md["usdc"], h["address"], min(with_headroom, balance))
+        pair_of = self._pair_of(md)
+        tx = self._write(h, c.functions.placeBuyOffer(market, outcome, shares, price))
+        ev = next((e for e in self._events(tx, c, "BuyOfferCreated", h["address"])
+                   if _eq(e["marketToken"], market) and _eq(e["buyer"], me)), None)
+        if ev is None:
+            add_missing_event_warning(tx, h["contract"], "BuyOfferCreated", ("offer_id",))
+        return {**tx, "offer_id": ev["offerId"] if ev else None, "amount": shares, "price_per_share": price,
+                "escrow": pair_of(ev["escrow"] if ev else escrow)}
+
+    def cancel_buy_offer(self, market: str, offer_id: int, host: Optional[str] = None) -> Dict[str, Any]:
+        """Cancel one of your buy offers and take back what is left of its money, or collect what a finished offer
+        could not refund. Any time: also while paused and after the result. Refused before sending when the offer is
+        not yours (or does not exist) or has nothing left ('offerBuyer' / 'nothing to refund'). Returns the tx plus
+        {'offer_id', 'refund' (``BuyOfferClosed.refund``, an ``Amount`` in the pair asset; None when the event is
+        missing)}."""
+        market = to_address(market, "market")
+        oid = to_uint(offer_id, "offerId")
+        h = self._resolve_host(market, host)
+        me = self._account
+        offer = self._read_buy_offer(h, market, oid)
+        if not _eq(offer["buyer"], me):
+            raise ValidationError("offerBuyer", f"Buy offer {oid} is not yours (or does not exist).")
+        if not offer["refundable"]:
+            raise ValidationError("nothing to refund", f"Buy offer {oid} is closed and has nothing left to return.")
+        md = self._market_data(h, market)
+        pair_of = self._pair_of(md)
+        c = self._host_contract(h)
+        tx = self._write(h, c.functions.cancelBuyOffer(market, oid))
+        evs = [e for e in self._events(tx, c, "BuyOfferClosed", h["address"])
+               if _eq(e["marketToken"], market) and e["offerId"] == oid]
+        if not evs:
+            add_missing_event_warning(tx, h["contract"], "BuyOfferClosed", ("refund",))
+        return {**tx, "offer_id": oid, "refund": pair_of(evs[-1]["refund"]) if evs else None}
+
+    def get_buy_offers(self, market: str, active_only: bool = False, outcome: Optional[int] = None,
+                       buyer: Optional[str] = None, host: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Every buy offer on a market (ids 0 .. next-1), optionally only active ones, one outcome, or one buyer (dicts:
+        see the module docstring). Escrows are raw pair asset. An offer with ``refundable`` set still holds money its
+        buyer can collect (``cancel_buy_offer``), also after the result. ``active_only`` must be a real bool
+        ('activeOnly'), ``outcome`` 0-255 ('outcome'), ``buyer`` an address ('buyer'), before any read."""
+        market = to_address(market, "market")
+        active_only = to_bool(active_only, "activeOnly", False)
+        if outcome is not None:
+            self._outcome_id(outcome)
+        who = None if buyer is None else to_address(buyer, "buyer")
+        h = self._resolve_host(market, host)
+        c = self._host_contract(h)
+        nxt = c.functions.nextBuyOfferId(market).call()
+        out: List[Dict[str, Any]] = []
+        for start in range(0, nxt, READ_BATCH):
+            ids = list(range(start, min(start + READ_BATCH, nxt)))
+            rows = multicall(self.client, [(c.functions.marketBuyOffers(market, i), h["contract"]) for i in ids])
+            out.extend(_buy_offer_of(h, market, i, r) for i, r in zip(ids, rows))
+        return [r for r in out if (not active_only or r["active"]) and (outcome is None or r["outcome_id"] == outcome)
+                and (who is None or _eq(r["buyer"], who))]
+
+    def cancel_against_offer(self, market: str, offer_id: int) -> Dict[str, Any]:
+        """Cancel one of your offers against outcomes (public markets) and take back what is left of its money, or
+        collect what a finished offer could not refund. Any time: also while paused and after the result. Refused
+        before sending when the offer is not yours (or does not exist) or has nothing left ('offerBuyer' / 'nothing to
+        refund'). ``client.get_claimables`` lists the offers that still hold money. Returns the tx plus {'offer_id',
+        'refund' (an ``Amount`` in the pair asset, read from the cancel's event; None when the event is missing)}."""
+        market = to_address(market, "market")
+        oid = to_uint(offer_id, "offerId")
+        h = self._public_host()
+        me = self._account
+        c = self._contract(h["address"], "TrancheMarket")
+        offer = _against_offer_of(h, market, oid, c.functions.marketBundleOffers(market, oid).call(), 0)
+        if not _eq(offer["buyer"], me):
+            raise ValidationError("offerBuyer", f"Offer against {oid} is not yours (or does not exist).")
+        if not offer["refundable"]:
+            raise ValidationError("nothing to refund", f"Offer against {oid} is closed and has nothing left to return.")
+        md = self._market_data(h, market)
+        pair_of = self._pair_of(md)
+        tx = self._write(h, c.functions.cancelBundleOffer(market, oid))
+        evs = [e for e in self._events(tx, c, "BundleOfferClosed", h["address"])
+               if _eq(e["marketToken"], market) and e["bundleId"] == oid]
+        if not evs:
+            add_missing_event_warning(tx, h["contract"], "BundleOfferClosed", ("refund",))
+        return {**tx, "offer_id": oid, "refund": pair_of(evs[-1]["refund"]) if evs else None}
+
+    def get_against_offers(self, market: str, active_only: bool = False, buyer: Optional[str] = None
+                           ) -> List[Dict[str, Any]]:
+        """Every offer against outcomes on a public market (ids 0 .. next-1), optionally only active ones or one
+        buyer's. Dicts: offer_id, market, host, buyer, outcomes (the outcomes it pays on: every outcome but the ones it
+        is against), units (payout still wanted, raw market tokens), price_per_unit (pair asset per unit of payout x
+        1e18), price (a decimal string), active (still taking sales), escrow (the money still locked, raw pair asset),
+        refundable (money its buyer can take back now with ``cancel_against_offer``: an open offer, or a done one whose
+        refund was refused). None on a private market. ``active_only`` must be a real bool ('activeOnly'), ``buyer`` an
+        address ('buyer'), before any read."""
+        market = to_address(market, "market")
+        active_only = to_bool(active_only, "activeOnly", False)
+        who = None if buyer is None else to_address(buyer, "buyer")
+        h = self._public_host()
+        c = self._contract(h["address"], "TrancheMarket")
+        nxt = c.functions.nextBundleOfferId(market).call()
+        if nxt == 0:
+            return []
+        n = int(c.functions.getNumOutcomes(market).call())
+        out: List[Dict[str, Any]] = []
+        for start in range(0, nxt, READ_BATCH):
+            ids = list(range(start, min(start + READ_BATCH, nxt)))
+            rows = multicall(self.client, [(c.functions.marketBundleOffers(market, i), h["contract"]) for i in ids])
+            out.extend(_against_offer_of(h, market, i, r, n) for i, r in zip(ids, rows))
+        return [r for r in out if (not active_only or r["active"]) and (who is None or _eq(r["buyer"], who))]
+
+    def reprice_orders(self, market: str, changes: Sequence[Dict[str, Any]], host: Optional[str] = None) -> Dict[str, Any]:
+        """New prices for your sell orders, in one transaction: each ``{"order_id", "price_per_share"}`` (0.001 to
+        1,000,000 of the pair asset per share, never 0: a str/float/Decimal like 0.42, or an int scaled by 1e18). The
+        shares stay listed and the orders keep their ids. Refused before sending: ``changes`` not a non-empty list of
+        such dicts ('changes'), an order twice ('orderIds'), the market resolved ('market resolved'), an order that is not
+        yours or does not exist ('orderSeller'), and an active market-priced order (it can't be repriced: cancel it and
+        list it again with a price; 'Price needed'). As on chain, an order of yours that was filled or cancelled, or
+        whose rest would be worth under one unit of the market's main at its new price, keeps its old price: the result
+        lists them in 'passed_over' (the ``OrderRepriced`` logs compared with the ids sent). When every order would be
+        passed over nothing is sent ('nothing to reprice'). Also while the host is paused. Returns the tx plus
+        {'repriced': [{'order_id', 'price_per_share'}] (``OrderRepriced``, in log order), 'passed_over': [{'order_id',
+        'reason' ('inactive' | 'order too small' | 'changed meanwhile')}]} (a reprice that passes some over is a result,
+        not an error)."""
+        market = to_address(market, "market")
+        if not isinstance(changes, (list, tuple)) or len(changes) == 0:
+            raise ValidationError("changes", "Pass at least one {order_id, price_per_share} change.")
+        parsed = []
+        for i, ch in enumerate(changes):
+            if not isinstance(ch, dict):
+                raise ValidationError("changes", f"changes[{i}] must be an {{order_id, price_per_share}} dict.")
+            extra = [k for k in ch if k not in ("order_id", "price_per_share")]
+            if extra:
+                raise ValidationError("changes", f"changes[{i}] has unknown keys: {', '.join(str(k) for k in extra)} (it "
+                                                 "takes order_id and price_per_share).")
+            parsed.append({"order_id": to_uint(ch.get("order_id"), "orderId"),
+                           "price": parse_book_price(ch.get("price_per_share"), False)})
+        if len({p["order_id"] for p in parsed}) != len(parsed):
+            raise ValidationError("orderIds", "An order may appear once per reprice.")
+        h = self._resolve_host(market, host)
+        me = self._account
+        md = self._market_data(h, market)
+        if md["resolved"]:
+            raise ValidationError("market resolved", "This market is resolved. Listings can't be changed now.")
+        orders = [self._read_order(h, market, p["order_id"]) for p in parsed]
+        min_order = self._min_order_of(md)
+        info = self.client.mains.get(md["ecosystem"])
+        expected_skip: Dict[int, str] = {}
+        for i, order in enumerate(orders):
+            if not _eq(order["seller"], me):
+                raise ValidationError("orderSeller", f"Order {order['order_id']} is not yours (or does not exist).")
+            if not order["active"]:
+                expected_skip[order["order_id"]] = "inactive"
+                continue
+            if order["is_market_price"]:
+                raise ValidationError("Price needed", f"Order {order['order_id']} follows the pool price and can't be "
+                                                      "repriced: cancel it and list it again with a price.")
+            if order["amount"] * parsed[i]["price"] * info.pair_unit // (PRICE_ONE * PRICE_ONE) < min_order:
+                expected_skip[order["order_id"]] = "order too small"
+        if len(expected_skip) == len(parsed):
+            why = [f"{oid}: {'filled or cancelled' if r == 'inactive' else 'worth under one unit of the main at its new price (cancel it)'}"
+                   for oid, r in expected_skip.items()]
+            raise ValidationError("nothing to reprice", f"None of these orders would take a new price ({'; '.join(why)}).")
+        c = self._host_contract(h)
+        tx = self._write(h, c.functions.repriceOrders(market, [p["order_id"] for p in parsed], [p["price"] for p in parsed]))
+        repriced = [{"order_id": e["orderId"], "price_per_share": e["pricePerShare"]}
+                    for e in self._events(tx, c, "OrderRepriced", h["address"]) if _eq(e["marketToken"], market)]
+        done = {r["order_id"] for r in repriced}
+        passed_over = [{"order_id": p["order_id"], "reason": expected_skip.get(p["order_id"], "changed meanwhile")}
+                       for p in parsed if p["order_id"] not in done]
+        return {**tx, "repriced": repriced, "passed_over": passed_over}
 
 
     def _resolve_host(self, market: str, ref: Optional[str] = None) -> Dict[str, str]:
@@ -561,6 +819,10 @@ class OrderBookModule(BaseModule):
             if not is_zero_address(md[0]):
                 return h
         raise ValidationError("unknown market", f"{market} is not a market on either host.")
+
+    def _public_host(self) -> Dict[str, str]:
+        """The address book's public host: offers against outcomes live only there."""
+        return _make_host(self._require(self.client.addresses.get("tranche"), "TrancheMarket"), "public")
 
 
     @property
@@ -609,39 +871,52 @@ class OrderBookModule(BaseModule):
         if outcome >= n:
             raise ValidationError("outcome", f"Outcome {outcome} is out of range (the market has {n}).")
 
-    def _current_price(self, host: Dict[str, str], market: str, outcome: int, md: Dict[str, Any]) -> int:
-        """The live share price of an outcome, as a fill uses it (same rounding): pair asset per share, 1e18 scale."""
-        vr = self._host_contract(host).functions.getOutcome(market, outcome).call()[0]
-        pair_price = self._contract(market, "FactoryToken").functions.getPairPrice().call()
-        pair_unit = self.client.mains.get(md["ecosystem"]).pair_unit
-        if md["total_odds_weight"] == 0 or pair_unit == 0:
-            return 0
-        return vr * PRICE_ONE // md["total_odds_weight"] * pair_price // pair_unit
+    def _ceiling(self, host: Dict[str, str], market: str, outcome: int) -> Dict[str, Any]:
+        """The book's cap of an outcome now and whether betting on it has closed (``bookCeiling``): the one view the
+        fills, the sweeps and the sales into buy offers all read. {'price' (pair asset per share, 1e18 scale),
+        'closed'}."""
+        price, closed = self._host_contract(host).functions.bookCeiling(market, outcome).call()
+        return {"price": price, "closed": bool(closed)}
 
-    def _check_invalid_live(self, host: Dict[str, str], market: str) -> None:
-        """"Invalid proposed": the public host fills no order while INVALID is the live proposal or has a panel vote in
-        the current round. The private host has no such stop."""
-        if host["kind"] == "private":
-            return
-        resolver = self._contract(host["address"], "TrancheMarket").functions.marketResolver(market).call()
-        if is_zero_address(resolver):
-            return
-        if self._contract(resolver, "MarketResolver").functions.invalidLive(market).call():
+    def _check_book_open(self, host: Dict[str, str], market: str) -> None:
+        """"Invalid proposed": the book fills nothing while it is stopped (``bookOpen`` False; on either host: INVALID
+        proposed or backed by a panel vote, once the caller has checked the pause and the result)."""
+        if not self._host_contract(host).functions.bookOpen(market).call():
             raise ValidationError(
                 "Invalid proposed",
                 "Listed shares can't be bought while the market might be voided (INVALID is proposed or backed by a vote).",
             )
 
-    def _fills_carry_fee(self, host: Dict[str, str], market: str, fills: Sequence[Dict[str, int]], buyer: str) -> bool:
-        """Does any of a sweep's quoted fills carry a fee (a buyer or seller tax above 0)? The buyer tax comes with the
-        budget quote; the seller's is read (``get_buy_order_cost`` of that fill) only when no fill has a buyer tax."""
-        if any(f["buyer_tax"] > 0 for f in fills):
-            return True
-        for f in fills:
-            q = self._quote_fill(host, market, f["order_id"], f["fill"], buyer)
-            if q["total_cost_to_buyer"] > q["net_to_seller"]:
-                return True
-        return False
+    def _earn_back_covers(self, host: Dict[str, str], market: str, seller: str, fee: int) -> bool:
+        """Does the seller of a fill earn back all of the buyer's ``fee`` (a set minter on the public host, while their
+        earn-back lasts)? Then no fee reaches the protocol and its path need not be open. False on the private host."""
+        if host["kind"] == "private":
+            return False
+        _paid, _collected, left = self._contract(host["address"], "TrancheMarket").functions.earnBackOf(market, seller).call()
+        return left >= fee
+
+    def _min_order_of(self, md: Dict[str, Any]) -> int:
+        """One unit of the market's main in raw pair asset (its launch pair reserve / 10,000; at least 1): the smallest
+        new order."""
+        reserve = self._contract(md["ecosystem"], "MainToken").functions.baseReserve1().call()
+        unit = reserve // 10_000
+        return 1 if unit == 0 else unit
+
+    def _check_min_order(self, md: Dict[str, Any], shares: int, price: int, what: str) -> int:
+        """A new listing or buy offer of ``shares`` at ``price`` (pair asset per share, 1e18 scale) must be worth at
+        least one unit of the market's main ('order too small'). Returns its value (raw pair asset)."""
+        minimum = self._min_order_of(md)
+        info = self.client.mains.get(md["ecosystem"])
+        value = shares * price * info.pair_unit // (PRICE_ONE * PRICE_ONE)
+        if value < minimum:
+            d = int(info.pair_decimals)
+            raise ValidationError("order too small", f"A {what} must be worth at least one unit of the market's main "
+                                                     f"({format_units(minimum, d)} {info.pair_symbol}); this one is worth "
+                                                     f"{format_units(value, d)}.")
+        return value
+
+    def _read_buy_offer(self, host: Dict[str, str], market: str, offer_id: int) -> Dict[str, Any]:
+        return _buy_offer_of(host, market, offer_id, self._host_contract(host).functions.marketBuyOffers(market, offer_id).call())
 
     def _check_fee_path(self, host: Dict[str, str], market: str, md: Dict[str, Any]) -> None:
         """The checks of a fill that carries a fee: 'convert closed' while the host cannot take fees, 'pair not active'
@@ -667,18 +942,23 @@ class OrderBookModule(BaseModule):
             )
 
     @staticmethod
-    def _fill_block(order: Dict[str, Any], buyer: str, current_price: int) -> Optional[ValidationError]:
-        """The first reasonless ``fill`` rule an order breaks (active, not the buyer's own, priced at or below the live
-        share price), or None."""
+    def _fill_block(order: Dict[str, Any], buyer: str, cap: Dict[str, Any]) -> Optional[ValidationError]:
+        """The first reasonless ``fill`` rule an order breaks (active, not the buyer's own, a price it can fill at now:
+        at or under the book's cap, and market-priced only while betting on its outcome is open), or None."""
         if not order["active"]:
             return ValidationError("orderActive", f"Order {order['order_id']} is no longer available.")
         if _eq(order["seller"], buyer):
             return ValidationError("ownOrder", f"Order {order['order_id']} is your own; you can't buy it.")
-        if not order["is_market_price"] and order["price_per_share"] > current_price:
+        if order["is_market_price"] and cap["closed"]:
+            return ValidationError("orderPrice", f"Order {order['order_id']} follows the pool price and betting on outcome "
+                                                 f"{order['outcome_id']} has closed: it no longer fills.")
+        over = cap["price"] == 0 if order["is_market_price"] else order["price_per_share"] > cap["price"]
+        if over:
+            asks = "the pool price" if order["is_market_price"] else f"{order['price']} per share"
             return ValidationError(
                 "orderPrice",
-                f"Order {order['order_id']} asks {order['price']} per share, above the live share price of "
-                f"{format_units(current_price, 18)} (pair asset per share): it can't fill now.",
+                f"Order {order['order_id']} asks {asks}, above what a share can be bought at now (the book's cap is "
+                f"{format_units(cap['price'], 18)} of the pair asset per share): it can't fill now.",
             )
         return None
 
