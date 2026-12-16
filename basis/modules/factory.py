@@ -303,7 +303,7 @@ class FactoryModule(BaseModule):
         start_lp: Union[int, float],
         frozen: bool = False,
         presale_tokens: Union[int, float] = 0,
-        supply_multiplier: Union[int, float] = 1,
+        supply_multiplier: Optional[Union[int, float]] = None,
         rewards_enabled: bool = False,
         auto_vest: bool = False,
         auto_vest_duration: Optional[Union[int, float]] = None,
@@ -327,7 +327,9 @@ class FactoryModule(BaseModule):
           or 1 are refused with ``ValidationError(field)``; None = the default False: the flags are fixed for life).
         - frozen: invite-only presale (only whitelisted wallets buy until the target is hit); needs presale_tokens > 0.
         - presale_tokens: presale size as a whole-token count (not wei). 0 = no presale.
-        - supply_multiplier: launch supply multiplier, 1 up to the main's maximum (read live; the refusal names it).
+        - supply_multiplier: launch supply multiplier, 1 up to the main's maximum (read live; the refusal names it). A token
+          launches at 1 pair unit / supply_multiplier. Default: the pair asset's USD price from the address book, so the token
+          launches at about $1 (1 on STASIS, 200 on tNVDA+, 2,500 on tETH+), as the site's create form does; 1 where the book has none.
         - rewards_enabled: holder rewards (paid in the pair asset), fixed for life.
         - auto_vest_duration: whole days, 1-990 (only used when ``auto_vest``).
         - reversed: create a reversed (meme+) token. Its presale must fit in half the launch supply, which grows with
@@ -401,7 +403,7 @@ class FactoryModule(BaseModule):
         built = self._build_create_params(
             symbol=symbol, name=name, hybrid_multiplier=hybrid_multiplier, start_lp=start_lp,
             frozen=params.pop("frozen", False), presale_tokens=params.pop("presale_tokens", 0),
-            supply_multiplier=params.pop("supply_multiplier", 1), rewards_enabled=params.pop("rewards_enabled", False),
+            supply_multiplier=params.pop("supply_multiplier", None), rewards_enabled=params.pop("rewards_enabled", False),
             auto_vest=params.pop("auto_vest", False), auto_vest_duration=params.pop("auto_vest_duration", None),
             gradual_autovest=params.pop("gradual_autovest", False), reversed=params.pop("reversed", False),
             main=params.pop("main", None),
@@ -556,6 +558,17 @@ class FactoryModule(BaseModule):
         except Exception as e:  # noqa: BLE001
             return {"token": token, "image_url": image_url, "metadata": None, "upload_error": _upload_error_of("metadata", e)}
 
+    def _dollar_supply_multiplier(self, info: Any, max_supply: int) -> int:
+        """The supplyMultiplier that launches a token at about $1 on ``info``'s main: the address book's
+        ``dollarSupplyMultiplier`` (the pair asset's USD price), at most the main's cap. 1 where the book gives none."""
+        for m in self.client.addresses.get("mains") or []:
+            if (info.key is not None and m.get("key") == info.key) or str(m.get("main", "")).lower() == info.main.lower():
+                v = m.get("dollarSupplyMultiplier")
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                    return min(v, max_supply)
+                return 1
+        return 1
+
     def _build_create_params(self, *, symbol, name, hybrid_multiplier, start_lp, frozen, presale_tokens,
                              supply_multiplier, rewards_enabled, auto_vest, auto_vest_duration, gradual_autovest,
                              reversed, main):
@@ -570,7 +583,7 @@ class FactoryModule(BaseModule):
             raise ValidationError(
                 "presaleTokens", f"presaleTokens counts whole tokens and is at most {MAX_UINT256 // 10 ** 18}; got {presale}."
             )
-        supply = to_uint(supply_multiplier if supply_multiplier is not None else 1, "supplyMultiplier")
+        given_supply = None if supply_multiplier is None else to_uint(supply_multiplier, "supplyMultiplier")
         frozen = to_bool(frozen, "frozen", False)
         rewards_enabled = to_bool(rewards_enabled, "rewardsEnabled", False)
         auto_vest = to_bool(auto_vest, "autoVest", False)
@@ -603,6 +616,7 @@ class FactoryModule(BaseModule):
             raise ValidationError("frozen needs presale", "A frozen (invite-only) token needs presaleTokens > 0.")
         if lp < 5000 or lp > 100000:
             raise ValidationError("invalid starting LP", f"startLP is basis points of the main's seed, 5000-100000 (50%-1000%); got {lp}.")
+        supply = given_supply if given_supply is not None else self._dollar_supply_multiplier(info, max_supply)
         if supply < 1 or supply > max_supply:
             raise ValidationError("invalid supply multiplier",
                                   f"supplyMultiplier must be 1-{max_supply} for {info.symbol}, got {supply}.")

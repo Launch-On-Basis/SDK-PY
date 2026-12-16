@@ -122,6 +122,7 @@ class ApiConfigMain(TypedDict, total=False):
     mainDecimals: int
     vault: Optional[str]
     maxSupplyMultiplier: int
+    dollarSupplyMultiplier: Optional[int]
     usdSource: str
     live: bool
 

@@ -20,6 +20,7 @@ class MainEntry(TypedDict, total=False):
     vault: str
     pairSymbol: str
     pairDecimals: int
+    dollarSupplyMultiplier: int
 
 
 ADDRESS_KEYS = (
@@ -77,7 +78,7 @@ ROBINHOOD_ADDRESSES: Dict[str, Any] = {
             "main": "0x0000000000000000000000000000000000000000",
             "pairAsset": "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",
             "vault": "0x0000000000000000000000000000000000000000",
-            "pairSymbol": "USDG", "pairDecimals": 6,
+            "pairSymbol": "USDG", "pairDecimals": 6, "dollarSupplyMultiplier": 1,
         },
     ],
     "defaultMain": "stasis-usdg",
@@ -110,21 +111,21 @@ ROBINHOOD_PAPER_ADDRESSES: Dict[str, Any] = {
             "main": "0xF67A81FD67f70CE23ef549966d14f09e73A375c2",
             "pairAsset": "0x477b7223Ce57f920A5e8F215112362bDA0d2B1f9",
             "vault": "0x5ffDf1030160Fc11699fC363711427a2D5B7D669",
-            "pairSymbol": "tUSDG", "pairDecimals": 6,
+            "pairSymbol": "tUSDG", "pairDecimals": 6, "dollarSupplyMultiplier": 1,
         },
         {
             "key": "tnvdaplus-tnvda", "label": "tNVDA+",
             "main": "0xDAe1DC94A2780226eF3B67e2b3ACf60BdffCc772",
             "pairAsset": "0xc6614201D7789FCB5b7B782D58De19ea8B900821",
             "vault": "0x5ffDf1030160Fc11699fC363711427a2D5B7D669",
-            "pairSymbol": "tNVDA", "pairDecimals": 18,
+            "pairSymbol": "tNVDA", "pairDecimals": 18, "dollarSupplyMultiplier": 200,
         },
         {
             "key": "tethplus-teth", "label": "tETH+",
             "main": "0xb846F84A3bA5CB18131c3EF1D7cEDFB35ae12ad1",
             "pairAsset": "0x7d2F1D4e3Af725CAE4D1b795352f3aB6323B1dED",
             "vault": "0x5ffDf1030160Fc11699fC363711427a2D5B7D669",
-            "pairSymbol": "tETH", "pairDecimals": 18,
+            "pairSymbol": "tETH", "pairDecimals": 18, "dollarSupplyMultiplier": 2500,
         },
     ],
     "defaultMain": "stasis-usdg",
@@ -133,7 +134,7 @@ ROBINHOOD_PAPER_ADDRESSES: Dict[str, Any] = {
 
 _ADDRESS_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 _ZERO_RE = re.compile(r"0x0{40}")
-_MAIN_ENTRY_KEYS = frozenset(("key", "label", "main", "pairAsset", "vault", "pairSymbol", "pairDecimals"))
+_MAIN_ENTRY_KEYS = frozenset(("key", "label", "main", "pairAsset", "vault", "pairSymbol", "pairDecimals", "dollarSupplyMultiplier"))
 
 
 def is_zero_address(address: Optional[str]) -> bool:
@@ -172,7 +173,7 @@ def _book_main(m: Any, i: int) -> Dict[str, Any]:
         raise ValidationError("addresses", f"addresses.mains[{i}] must be an object, got {_shown(m)}.")
     for k in m:
         if k not in _MAIN_ENTRY_KEYS:
-            order = ("key", "label", "main", "pairAsset", "vault", "pairSymbol", "pairDecimals")
+            order = ("key", "label", "main", "pairAsset", "vault", "pairSymbol", "pairDecimals", "dollarSupplyMultiplier")
             raise ValidationError("addresses", f'addresses.mains[{i}] has an unknown key "{k}".{did_you_mean([k], order)}')
     key = m.get("key")
     if not isinstance(key, str) or not key:
@@ -184,6 +185,9 @@ def _book_main(m: Any, i: int) -> Dict[str, Any]:
     dec = m.get("pairDecimals")
     if dec is not None and (isinstance(dec, bool) or not isinstance(dec, int) or dec < 0 or dec > 255):
         raise ValidationError("addresses", f"addresses.mains[{i}].pairDecimals must be a whole number 0-255, got {_shown(dec)}.")
+    dsm = m.get("dollarSupplyMultiplier")
+    if dsm is not None and (isinstance(dsm, bool) or not isinstance(dsm, int) or dsm < 1):
+        raise ValidationError("addresses", f"addresses.mains[{i}].dollarSupplyMultiplier must be a whole number of at least 1, got {_shown(dsm)}.")
     out: Dict[str, Any] = {
         "key": key, "label": m.get("label") if m.get("label") is not None else key,
         "main": _book_address(m.get("main"), f"mains[{i}].main"),
@@ -194,6 +198,8 @@ def _book_main(m: Any, i: int) -> Dict[str, Any]:
         out["pairSymbol"] = m["pairSymbol"]
     if dec is not None:
         out["pairDecimals"] = dec
+    if dsm is not None:
+        out["dollarSupplyMultiplier"] = dsm
     return out
 
 
