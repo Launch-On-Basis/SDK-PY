@@ -20,6 +20,7 @@ from web3 import Web3
 
 from ..config.addresses import is_zero_address
 from ..core.base import BaseModule
+from ..core.errors import ValidationError
 from ..core.revert import decode_revert
 from ..core.units import to_address, to_bool, to_uint
 
@@ -102,8 +103,9 @@ class HopExecutorModule(BaseModule):
         than the address book's (``trading.quote_swap`` passes the one trades use).
 
         Returns {fits (the swap fits what it meets now: ``amount_in`` and, when given, ``gross_out`` within caps_left on
-        Robinhood Chain, within the full caps on a chain whose contract block is its own), blocked ('above cap' when it
-        does not fit, else None), caps {max_in, max_out}, caps_left {in_left, out_left}, busy (fits the full caps but not
+        Robinhood Chain, within the full caps on a chain whose contract block is its own), blocked ('no route' when the
+        executor has no route for the pair: its caps read 0 / 0, and a route always has caps; 'above cap' when it does not
+        fit; else None), caps {max_in, max_out}, caps_left {in_left, out_left}, busy (fits the full caps but not
         what is left now: other hops used part of them; on Robinhood Chain the swap is blocked until the window turns
         over, wait about 12 seconds; elsewhere a swap in a later block is usually fine, information only)}."""
         x = to_uint(amount_in, "amountIn")
@@ -118,17 +120,30 @@ class HopExecutorModule(BaseModule):
             return x <= in_cap and (out is None or out <= out_cap)
 
         full, left = within(max_in, max_out), within(in_left, out_left)
-        fits = left if getattr(self.client.chain_config, "contract_block_is_l1", False) else full
-        return {"fits": fits, "blocked": None if fits else "above cap", "caps": {"max_in": max_in, "max_out": max_out},
-                "caps_left": {"in_left": in_left, "out_left": out_left}, "busy": full and not left}
+        no_route = max_in == 0 and max_out == 0
+        fits = not no_route and (left if getattr(self.client.chain_config, "contract_block_is_l1", False) else full)
+        blocked = "no route" if no_route else None if fits else "above cap"
+        return {"fits": fits, "blocked": blocked, "caps": {"max_in": max_in, "max_out": max_out},
+                "caps_left": {"in_left": in_left, "out_left": out_left}, "busy": not no_route and full and not left}
 
     def route_count(self) -> int:
         """Number of routes."""
         return self._exec.functions.routeCount().call()
 
     def route_at(self, i: int) -> Dict[str, Any]:
-        """The i-th route with its hops and caps (the order can change). ``i`` a whole number."""
-        token_in, token_out, hops, max_in, max_out = self._exec.functions.routeAt(to_uint(i, "index")).call()
+        """The i-th route with its hops and caps (the order can change). ``i`` a whole number; an index past the last
+        route is ValidationError('index'), naming how many routes there are (none on an executor without routes)."""
+        index = to_uint(i, "index")
+        try:
+            token_in, token_out, hops, max_in, max_out = self._exec.functions.routeAt(index).call()
+        except Exception:
+            n = self.route_count()
+            if index >= n:
+                raise ValidationError("index", "The hop executor has no routes: there is no outside exchange route to read."
+                                      if n == 0 else
+                                      f"No route at index {index}: the hop executor has {n} route{'' if n == 1 else 's'} "
+                                      f"(index 0 to {n - 1}).") from None
+            raise
         return {"token_in": token_in, "token_out": token_out, "hops": [_to_hop(h) for h in hops],
                 "max_in": max_in, "max_out": max_out}
 

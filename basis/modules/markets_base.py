@@ -1218,10 +1218,14 @@ class MarketsBase(BaseModule):
                 "remaining": opt_amount(tokens_of, ev["remaining"] if ev else None)}
 
     def disable_freeze(self, market: str) -> Dict[str, Any]:
-        """End the market token's whitelist (frozen) phase. Creator only. Returns the tx plus 'frozen': False once
-        the token logged ``FreezeLifted`` (None when the event is missing)."""
+        """End the market token's whitelist (frozen) phase. Creator only. A market that is not frozen (its presale
+        over, or never invite-only) is refused before sending ('not frozen': nothing would change). Returns the tx plus
+        'frozen': False once the token logged ``FreezeLifted`` (None when the event is missing)."""
         market = to_address(market, "market")
         self._require_creator(market)
+        if not self._contract(market, "FactoryToken").functions.frozen().call():
+            raise ValidationError("not frozen", f"Market {market} is not frozen: anyone can already bet on it, so there is "
+                                                "nothing to end. Nothing was sent.")
         tx = self._send(self._host.functions.disableFreeze(market), self._contract_name)
         lifted = bool(self._events(tx, self._contract(market, "FactoryToken"), "FreezeLifted", market))
         if not lifted:

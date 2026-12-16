@@ -81,7 +81,7 @@ Address-book keys use the TS spelling (camelCase). A chain without a preset is a
 | `client.market_reader` | Bet quotes, live market state, redeemables, sliced redemption plans |
 | `client.prediction_markets` | Public host: gated create (close time, results time, per-answer closes), `check_buy`, buy with any accepted input token (with a deadline), redeem; sets for market makers (mint, return, earn-back, matching) |
 | `client.private_markets` | Private host: voter panels, ranked votes, finalize window |
-| `client.order_book` | Listings and buy offers on market shares (both hosts), offers against outcomes (public): fills with `max_cost`, an AMM sweep, repricing, the book's price cap, cancels that collect every refund |
+| `client.order_book` | Listings and buy offers on market shares (both hosts), sales into buy offers, offers against outcomes (public: place, fill from sell orders, cancel): fills with `max_cost`, an AMM sweep, repricing, the book's price cap, cancels that collect every refund |
 | `client.resolver` | Ranked propose/dispute/veto/vote with bonds, status helper, ranking keys |
 | `client.updown` | Up/Down rounds: not enabled yet |
 | `client.agent` | ERC-8004 agent identity on the chain's registry: register, the signed first sync (`sync_signed`), update. `create(agent=...)` onboards a new agent wallet |

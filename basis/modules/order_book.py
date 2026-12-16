@@ -34,8 +34,8 @@ from ..core.market_book import PRICE_MAX, PRICE_MIN, PRICE_ONE, parse_book_price
 from ..core.multicall import multicall
 from ..core.ranking import whole_number
 from ..core.revert import BasisContractError, rpc_error_kind
-from ..core.units import (Amount, format_units, max_with_slippage, opt_uint, parse_amount, to_address, to_amount, to_bool,
-                          to_uint)
+from ..core.units import (Amount, format_units, max_with_slippage, min_with_slippage, opt_uint, parse_amount, to_address,
+                          to_amount, to_bool, to_uint, validate_slippage_bps)
 
 HumanAmount = Union[int, str, float, Decimal]
 
@@ -45,6 +45,9 @@ AMM_DUST = 255
 MAX_SWEEP_ORDERS = 25
 _ESCROW_HEADROOM_BPS = 100
 REPRICE_PASSED_REASONS = ("inactive", "order too small", "changed meanwhile")
+MAX_SALE_OFFERS = 24
+_UNIT_CEILING_BP = 9_900
+_MAX_AGAINST_OUTCOMES = 150
 
 
 def _eq(a: str, b: str) -> bool:
@@ -96,6 +99,49 @@ def _against_offer_of(host: Dict[str, str], market: str, offer_id: int, r: Seque
         "price": format_units(price_per_unit, 18), "active": bool(active), "escrow": escrow,
         "refundable": not is_zero_address(buyer) and (bool(active) or escrow > 0),
     }
+
+
+def _sale_offer_ids(v: Any) -> List[int]:
+    """``offer_ids`` of a sale into buy offers: 1 to 24 whole numbers, none twice ('offerIds')."""
+    if not isinstance(v, (list, tuple)) or len(v) == 0 or len(v) > MAX_SALE_OFFERS:
+        raise ValidationError("offerIds", f"offerIds must be an array of 1 to {MAX_SALE_OFFERS} buy offer ids.")
+    ids = [to_uint(x, "offerIds") for x in v]
+    if len(set(ids)) != len(ids):
+        raise ValidationError("offerIds", "A buy offer may appear once per sale.")
+    return ids
+
+
+def _against_list(v: Any) -> List[int]:
+    """The outcomes an offer is against: one outcome, or a non-empty list of them, each 0-255, none twice
+    ('against')."""
+    lst = [v] if (isinstance(v, int) and not isinstance(v, bool)) else v
+    if not isinstance(lst, (list, tuple)) or len(lst) == 0:
+        raise ValidationError("against", "against must be an outcome (a whole number) or a non-empty array of them.")
+    out = []
+    for x in lst:
+        o = whole_number(x)
+        if o is None or o < 0 or o > 255:
+            raise ValidationError("outcome", f"Outcome must be 0-255, got {x}.")
+        out.append(o)
+    if len(set(out)) != len(out):
+        raise ValidationError("against", "An outcome may appear once in against.")
+    return out
+
+
+def _ask_id_list(v: Any) -> List[int]:
+    """``ask_ids`` of a fill: a non-empty list of whole numbers ('askIds')."""
+    if not isinstance(v, (list, tuple)) or len(v) == 0:
+        raise ValidationError("askIds", "askIds must be a non-empty array of sell order ids (one per outcome the offer "
+                                        "pays on).")
+    return [to_uint(x, "askIds") for x in v]
+
+
+def _mask_of(outcomes: Sequence[int]) -> int:
+    """The outcomes as a bit mask (bit i = outcome i)."""
+    m = 0
+    for i in outcomes:
+        m |= 1 << i
+    return m
 
 
 class OrderBookModule(BaseModule):
@@ -724,6 +770,411 @@ class OrderBookModule(BaseModule):
             out.extend(_against_offer_of(h, market, i, r, n) for i, r in zip(ids, rows))
         return [r for r in out if (not active_only or r["active"]) and (who is None or _eq(r["buyer"], who))]
 
+
+    def quote_sell_into_buy_offers(self, market: str, outcome: int, shares: HumanAmount,
+                                   offer_ids: Optional[Sequence[int]] = None, seller: Optional[str] = None,
+                                   host: Optional[str] = None) -> Dict[str, Any]:
+        """What selling ``shares`` of ``outcome`` (int raw, 18 decimals, or a human str/float/Decimal) into buy offers
+        pays now: the offers it goes into (``offer_ids``, or picked: the outcome's offers that can take a sale now, the
+        best price first, as many as the shares need, at most 24), the shares they take and what you receive (each
+        offer's whole price; the buyers pay their own fee). ``seller``: whose shares and earn-back (default the
+        signer). Returns {'outcome', 'shares' (asked, raw), 'offer_ids', 'sold' (shares the offers take, raw), 'net'
+        (what the seller receives, an ``Amount`` in the pair asset), 'blocked' ({'reason', 'message'} when
+        ``sell_into_buy_offers`` would refuse it now: 'host paused', 'market resolved', 'Book closed', 'Unlocked
+        shares', 'no buy offers'; else None)}. Both hosts."""
+        market = to_address(market, "market")
+        outcome = self._outcome_id(outcome)
+        amount = parse_amount(shares, 18, "shares")
+        if amount == 0:
+            raise ValidationError("shares", "Sell at least some shares (shares must be above 0).")
+        ids_in = None if offer_ids is None else _sale_offer_ids(offer_ids)
+        who = self._account if seller is None else to_address(seller, "seller")
+        h = self._resolve_host(market, host)
+        md = self._market_data(h, market)
+        self._check_outcome(h, market, outcome)
+        return self._sale_quote(h, market, md, outcome, amount, ids_in, who)
+
+    def sell_into_buy_offers(self, market: str, outcome: int, shares: HumanAmount,
+                             offer_ids: Optional[Sequence[int]] = None, min_net: Optional[int] = None,
+                             slippage_bps: Optional[int] = None, host: Optional[str] = None) -> Dict[str, Any]:
+        """Sell ``shares`` of ``outcome`` (int raw, 18 decimals, or a human str/float/Decimal) into the buy offers
+        waiting on it: each offer pays its whole price, and its buyer pays their fee on top out of its locked money.
+        The offers are ``offer_ids`` (in that order, at most 24) or picked as ``quote_sell_into_buy_offers`` does; an
+        offer that can no longer take a sale when it lands is passed over, as on chain. ``min_net`` (the least pair
+        asset to receive, raw) defaults to the quote less the slippage; an explicit one above the quote is refused
+        ('minNet'). Refused before sending: the quote's ``blocked`` reasons, ``offer_ids`` not 1 to 24 whole numbers
+        without repeats ('offerIds'), a host that cannot take the buyers' fees ('convert closed', 'pair not active'), a
+        paused pair asset ('pair asset paused'). Shares in sell orders are locked: cancel those to sell them here.
+        Returns the tx plus {'outcome', 'offer_ids', 'min_net' (Amount), 'sold' (shares, raw; None when the logs show
+        none), 'net' (Amount received; None likewise), 'sales': [{'offer_id', 'buyer', 'amount', 'base',
+        'buyer_paid', 'seller_net'}] (``BuyOfferFilled``)}. Both hosts."""
+        market = to_address(market, "market")
+        outcome = self._outcome_id(outcome)
+        amount = parse_amount(shares, 18, "shares")
+        if amount == 0:
+            raise ValidationError("shares", "Sell at least some shares (shares must be above 0).")
+        ids_in = None if offer_ids is None else _sale_offer_ids(offer_ids)
+        min_in = opt_uint(min_net, "minNet")
+        if min_in == 0:
+            raise ValidationError("minNet", "A zero minNet is never sent; omit it to derive it from a quote.")
+        if slippage_bps is not None:
+            validate_slippage_bps(slippage_bps)
+        me = self._account
+        h = self._resolve_host(market, host)
+        md = self._market_data(h, market)
+        self._check_outcome(h, market, outcome)
+        q = self._sale_quote(h, market, md, outcome, amount, ids_in, me)
+        if q["blocked"]:
+            raise ValidationError(q["blocked"]["reason"], q["blocked"]["message"])
+        net = q["net"].raw
+        if min_in is not None and min_in > net:
+            raise ValidationError("minNet", f"minNet {min_in} is above what this sale pays now ({net}): lower it, or omit it.")
+        floor = min_in if min_in is not None else min_with_slippage(
+            net, slippage_bps if slippage_bps is not None else self.client.slippage_bps["trade"])
+        if floor == 0:
+            raise ValidationError("minNet", f"The quote ({net}) rounds to a zero minNet: sell more.")
+        self._check_fee_path(h, market, md)
+        self._refuse_paused_pair(md)
+        pair_of = self._pair_of(md)
+        c = self._host_contract(h)
+        tx = self._write(h, c.functions.sellIntoBuyOffers(market, outcome, q["offer_ids"], amount, floor))
+        sales = [{
+            "offer_id": e["offerId"], "buyer": e["buyer"], "amount": e["amount"], "base": pair_of(e["base"]),
+            "buyer_paid": pair_of(e["buyerPaid"]), "seller_net": pair_of(e["sellerNet"]),
+        } for e in self._events(tx, c, "BuyOfferFilled", h["address"]) if _eq(e["marketToken"], market) and _eq(e["seller"], me)]
+        if not sales:
+            add_missing_event_warning(tx, h["contract"], "BuyOfferFilled", ("sold", "net"))
+        return {**tx, "outcome": outcome, "offer_ids": q["offer_ids"], "min_net": pair_of(floor),
+                "sold": sum(x["amount"] for x in sales) if sales else None,
+                "net": pair_of(sum(x["seller_net"].raw for x in sales)) if sales else None,
+                "sales": sales}
+
+    def _sale_quote(self, h: Dict[str, str], market: str, md: Dict[str, Any], outcome: int, amount: int,
+                    ids_in: Optional[List[int]], seller: str) -> Dict[str, Any]:
+        """A sale of ``amount`` shares of ``outcome`` by ``seller``: the offers (given, else picked), the host's own
+        quote, and why it would be refused now."""
+        pair_of = self._pair_of(md)
+
+        def out(ids, sold, net, blocked):
+            return {"outcome": outcome, "shares": amount, "offer_ids": ids, "sold": sold, "net": pair_of(net),
+                    "blocked": blocked}
+
+        c = self._host_contract(h)
+        paused = c.functions.paused().call()
+        book_open = c.functions.bookOpen(market).call()
+        if paused:
+            return out(ids_in or [], 0, 0, {"reason": "host paused", "message": "Trading is paused on this market host "
+                                                                                 "right now: no sales into buy offers."})
+        if md["resolved"]:
+            return out(ids_in or [], 0, 0, {"reason": "market resolved",
+                                            "message": "This market is resolved: no sales into buy offers."})
+        if not book_open:
+            return out(ids_in or [], 0, 0, {"reason": "Book closed", "message": "Buy offers take no sales while the market "
+                                            "might be voided (INVALID is proposed or backed by a vote)."})
+        held = c.functions.getUserShares(market, seller, outcome).call()
+        locked = c.functions.sharesLockedInOrders(market, seller, outcome).call()
+        free = held - locked if held > locked else 0
+        if free < amount:
+            more = " (shares in sell orders are locked: cancel those to sell them here)" if locked > 0 else ""
+            return out(ids_in or [], 0, 0, {"reason": "Unlocked shares",
+                                            "message": f"{seller} holds {free} unlisted shares of outcome {outcome} (raw), "
+                                                       f"below the {amount} to sell{more}."})
+        ids = ids_in
+        if ids is None:
+            cap = self._ceiling(h, market, outcome)
+            offers = [b for b in self.get_buy_offers(market, active_only=True, outcome=outcome, host=h["kind"])
+                      if not _eq(b["buyer"], seller) and b["price_per_share"] <= cap["price"] and b["escrow"] > 0]
+            offers.sort(key=lambda b: (-b["price_per_share"], b["offer_id"]))
+            ids, room = [], 0
+            for b in offers:
+                if room >= amount or len(ids) >= MAX_SALE_OFFERS:
+                    break
+                ids.append(b["offer_id"])
+                room += b["amount"]
+        if not ids:
+            return out([], 0, 0, {"reason": "no buy offers",
+                                   "message": f"No buy offer on outcome {outcome} takes a sale now (none open at or under "
+                                              "the book's cap, or only your own)."})
+        sold, net = c.functions.quoteSellIntoBuyOffers(market, outcome, ids, amount, seller).call()
+        if sold == 0:
+            return out(ids, 0, 0, {"reason": "no buy offers",
+                                   "message": f"None of buy offers {', '.join(str(i) for i in ids)} takes a sale of outcome "
+                                              f"{outcome} now (done, another outcome, your own, or priced above the book's "
+                                              "cap)."})
+        return out(ids, sold, net, None)
+
+
+    def quote_against_offer(self, market: str, against: Union[int, Sequence[int]], units: HumanAmount,
+                            price_per_unit: Union[int, str, float, Decimal], buyer: Optional[str] = None) -> Dict[str, Any]:
+        """What an offer against ``against`` (one outcome or a list: the offer pays if any other outcome wins) for
+        ``units`` of payout (int raw market tokens, or a human str/float/Decimal) at ``price_per_unit`` (pair asset per
+        unit of payout: a str/float/Decimal like 0.4, or an int scaled by 1e18) would lock, for ``buyer`` (default the
+        signer). Returns {'market', 'against', 'outcomes' (it pays on), 'units', 'price_per_unit', 'cost' (units x
+        price), 'fee' (the buyer's), 'escrow' (both; ``Amount``s in the pair asset), 'ceiling' (the most a unit fills
+        at now, pair asset per unit x 1e18: 99% of a market token at its live price), 'fills_now' (price at or under
+        it), 'blocked' ({'reason', 'message'} when ``place_against_offer`` would refuse it now; else None)}."""
+        market = to_address(market, "market")
+        lst = _against_list(against)
+        price = parse_book_price(price_per_unit, False)
+        amount = parse_amount(units, 18, "units")
+        if amount == 0:
+            raise ValidationError("units", "units must be above 0: the payout wanted, in market tokens.")
+        who = self._account if buyer is None else to_address(buyer, "buyer")
+        return self._against_quote(market, lst, amount, price, who)
+
+    def place_against_offer(self, market: str, against: Union[int, Sequence[int]], units: HumanAmount,
+                            price_per_unit: Union[int, str, float, Decimal]) -> Dict[str, Any]:
+        """Bet against outcomes: offer to buy a payout of ``units`` market tokens (int raw, or a human
+        str/float/Decimal) if any outcome but ``against`` wins (one outcome, "NO on it", or a list), at
+        ``price_per_unit`` of the pair asset per unit of payout (a str/float/Decimal like 0.4, or an int scaled by 1e18;
+        0.001 to 1,000,000). Public winner-takes-all markets, once betting has closed. Locks the price of the payout
+        plus your fee (approved to the host with a little headroom for a fee change); sellers of the other outcomes
+        fill it, all of them together or not at all, and part of it can fill. It fills only while its price is at or
+        under 99% of a market token at its live price (``quote_against_offer()["ceiling"]``): above it, it waits. Worth
+        at least one unit of the market's main. Cancel it with ``cancel_against_offer`` (also what is left after the
+        result). Refused before the approval: ``against`` not 1 or more outcomes without repeats that leave at least
+        one ('against' / 'outcome'), sets not open ('Sets closed', naming why: a private, open-ended or podium market,
+        betting still open, paused, resolved, the book stopped, more than 150 outcomes), a presale token without your
+        wallet on its whitelist ('not whitelisted'), 'pair unit', 'order too small', 'insufficient balance', a paused
+        pair asset. Returns the tx plus {'offer_id' (None when the event is missing), 'against', 'outcomes', 'units',
+        'price_per_unit', 'escrow' (Amount)}."""
+        market = to_address(market, "market")
+        lst = _against_list(against)
+        price = parse_book_price(price_per_unit, False)
+        amount = parse_amount(units, 18, "units")
+        if amount == 0:
+            raise ValidationError("units", "units must be above 0: the payout wanted, in market tokens.")
+        me = self._account
+        q = self._against_quote(market, lst, amount, price, me)
+        if q["blocked"]:
+            raise ValidationError(q["blocked"]["reason"], q["blocked"]["message"])
+        h = self._public_host()
+        md = self._market_data(h, market)
+        balance = self._balance_of(md["usdc"], me)
+        if balance < q["escrow"].raw:
+            raise ValidationError("insufficient balance", f"Not enough pair asset: the offer locks {q['escrow'].raw} (the "
+                                                          f"price plus your fee), you hold {balance} (raw).")
+        self._refuse_paused_pair(md)
+        with_headroom = q["escrow"].raw + q["cost"].raw * _ESCROW_HEADROOM_BPS // 10_000
+        self._ensure_allowance(md["usdc"], h["address"], min(with_headroom, balance))
+        pair_of = self._pair_of(md)
+        c = self._contract(h["address"], "TrancheMarket")
+        tx = self._write(h, c.functions.placeBundleOffer(market, _mask_of(q["outcomes"]), amount, price))
+        ev = next((e for e in self._events(tx, c, "BundleOfferCreated", h["address"])
+                   if _eq(e["marketToken"], market) and _eq(e["buyer"], me)), None)
+        if ev is None:
+            add_missing_event_warning(tx, h["contract"], "BundleOfferCreated", ("offer_id",))
+        return {**tx, "offer_id": ev["bundleId"] if ev else None, "against": q["against"], "outcomes": q["outcomes"],
+                "units": amount, "price_per_unit": price, "escrow": pair_of(ev["escrow"]) if ev else q["escrow"]}
+
+    def _against_quote(self, market: str, lst: List[int], units: int, price: int, buyer: str) -> Dict[str, Any]:
+        """The figures and refusals of an offer against ``lst`` on ``market`` (the public host), for ``buyer``."""
+        h = self._public_host()
+        c = self._contract(h["address"], "TrancheMarket")
+        md = self._market_data(h, market)
+        n = int(c.functions.getNumOutcomes(market).call())
+        bad = next((x for x in lst if x >= n), None)
+        if bad is not None:
+            raise ValidationError("outcome", f"Outcome {bad} is out of range (the market has {n}).")
+        if len(lst) >= n:
+            raise ValidationError("against", f"An offer must pay on at least one outcome: it can't be against all {n}.")
+        outcomes = [i for i in range(n) if i not in lst]
+        info = self.client.mains.get(md["ecosystem"])
+        rate = int(self.client.taxes.get_tax_rate(market, buyer))
+        tok = self._contract(market, "FactoryToken").functions
+        token_price = tok.getPairPrice().call()
+        cost = units * price * info.pair_unit // (PRICE_ONE * PRICE_ONE)
+        fee = cost * rate // 10_000
+        ceiling = _UNIT_CEILING_BP * 10 ** 14 * token_price // info.pair_unit
+        pair_of = self._pair_of(md)
+        blocked = self._against_block(h, market, md, n)
+        if not blocked and tok.frozen().call() and not tok.whitelisted(buyer).call():
+            blocked = {"reason": "not whitelisted",
+                       "message": f"Market token {market} is still in its presale and {buyer} is not on its whitelist."}
+        if not blocked:
+            meta = self.client.mains.token_meta(md["usdc"])
+            if 10 ** int(meta["decimals"]) != info.pair_unit:
+                blocked = {"reason": "pair unit", "message": "The order book can't settle in this market's currency (pair "
+                                                             "asset decimals do not match the main's PAIR_UNIT)."}
+        if not blocked:
+            minimum = self._min_order_of(md)
+            if cost < minimum:
+                d = int(info.pair_decimals)
+                blocked = {"reason": "order too small",
+                           "message": f"An offer against outcomes must be worth at least one unit of the market's main "
+                                      f"({format_units(minimum, d)} {info.pair_symbol}); this one is worth "
+                                      f"{format_units(cost, d)}."}
+        return {"market": market, "against": sorted(lst), "outcomes": outcomes, "units": units, "price_per_unit": price,
+                "cost": pair_of(cost), "fee": pair_of(fee), "escrow": pair_of(cost + fee), "ceiling": ceiling,
+                "fills_now": price <= ceiling, "blocked": blocked}
+
+    def _against_block(self, h: Dict[str, str], market: str, md: Dict[str, Any], n: Optional[int]) -> Optional[Dict[str, str]]:
+        """Why offers against outcomes can't be placed or filled on ``market`` now ('Sets closed', naming why), or
+        None: the host paused, the market resolved, open-ended, betting still open (before end_time), the book stopped,
+        more than 150 outcomes, or (placing only, ``n`` given) a podium market (a payout by place has no single
+        price)."""
+        c = self._contract(h["address"], "TrancheMarket")
+        paused = c.functions.paused().call()
+        book_open = c.functions.bookOpen(market).call()
+        now = self.web3.eth.get_block("latest")["timestamp"]
+        outcomes = n if n is not None else int(c.functions.getNumOutcomes(market).call())
+
+        def closed(why):
+            return {"reason": "Sets closed", "message": f"Offers against outcomes are not open on market {market}: {why}."}
+        if paused:
+            return closed("the public market host is paused")
+        if md["resolved"]:
+            return closed("it is resolved")
+        if md["end_time"] == 0:
+            return closed("it is open-ended (they trade only on a dated market, once betting has closed)")
+        if now < md["end_time"]:
+            return closed(f"betting is open until {md['end_time']} (chain time {now}); they open once it has closed")
+        if not book_open:
+            return closed("the book is stopped while the market might be voided (INVALID is proposed or backed by a vote)")
+        if outcomes > _MAX_AGAINST_OUTCOMES:
+            return closed(f"it has {outcomes} outcomes; at most {_MAX_AGAINST_OUTCOMES}")
+        if n is not None and len(c.functions.getTrancheBP(market).call()) != 1:
+            return closed("it pays by place (a podium market): offers against outcomes need a winner-takes-all market")
+        return None
+
+    def quote_fill_against_offer(self, market: str, offer_id: int, units: Union[HumanAmount, str],
+                                 ask_ids: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+        """What filling ``units`` of offer against outcomes ``offer_id`` (int raw market tokens of payout, a human
+        str/float/Decimal, or "max": all it has left that its money pays for) from sell orders leaves you: one priced
+        sell order per outcome it pays on (``ask_ids``, in outcome order, or the cheapest that hold enough), each
+        handing the offer's buyer the shares that pay those units if its outcome wins, at the order's price. The offer
+        pays its price for the units (its buyer pays their fee on top); you keep what the orders leave of it. You pay
+        nothing but gas, and may be the seller of the orders yourself. Returns {'offer_id', 'buyer', 'outcomes',
+        'units', 'ask_ids', 'legs': [{'outcome', 'order_id', 'seller', 'shares', 'cost'}], 'pays', 'spent',
+        'leftover' (``Amount``s in the pair asset), 'blocked' ({'reason', 'message'} when ``fill_against_offer`` would
+        refuse it now; else None)}."""
+        market = to_address(market, "market")
+        oid = to_uint(offer_id, "offerId")
+        units_in = "max" if units == "max" else parse_amount(units, 18, "units")
+        if units_in == 0:
+            raise ValidationError("units", "units must be above 0 (or 'max').")
+        asks = None if ask_ids is None else _ask_id_list(ask_ids)
+        return self._fill_quote(market, oid, units_in, asks)
+
+    def fill_against_offer(self, market: str, offer_id: int, units: Union[HumanAmount, str],
+                           ask_ids: Optional[Sequence[int]] = None, min_leftover: Optional[int] = None) -> Dict[str, Any]:
+        """Fill ``units`` of an offer against outcomes from sell orders (see ``quote_fill_against_offer``): you keep
+        what the orders leave of the offer's price, at least ``min_leftover`` (raw; default: the quoted leftover, so an
+        order repriced meanwhile makes it revert instead of leaving you less). Nothing to approve: the offer's locked
+        money pays the sellers. Refused before sending: the quote's ``blocked`` reasons ('Sets closed', 'bundle',
+        'above ceiling', 'set too small', 'ask' / 'no ask' / 'one ask per option', 'asks above the bundle'), an explicit
+        ``min_leftover`` above the quote ('minLeftover'), a host that cannot take the fees ('convert closed', 'pair not
+        active'), a paused pair asset. Returns the tx plus {'offer_id', 'units', 'ask_ids', 'min_leftover' (Amount),
+        'fills' (``OrderFilled`` of the legs), 'pays', 'buyer_paid', 'leftover' (``BundleOfferFilled``; None when
+        missing)}."""
+        market = to_address(market, "market")
+        oid = to_uint(offer_id, "offerId")
+        units_in = "max" if units == "max" else parse_amount(units, 18, "units")
+        if units_in == 0:
+            raise ValidationError("units", "units must be above 0 (or 'max').")
+        asks = None if ask_ids is None else _ask_id_list(ask_ids)
+        min_in = opt_uint(min_leftover, "minLeftover")
+        q = self._fill_quote(market, oid, units_in, asks)
+        if q["blocked"]:
+            raise ValidationError(q["blocked"]["reason"], q["blocked"]["message"])
+        left = q["leftover"].raw
+        if min_in is not None and min_in > left:
+            raise ValidationError("minLeftover", f"minLeftover {min_in} is above what this fill leaves you now ({left}): "
+                                                 "lower it, or omit it.")
+        floor = min_in if min_in is not None else left
+        h = self._public_host()
+        md = self._market_data(h, market)
+        self._check_fee_path(h, market, md)
+        self._refuse_paused_pair(md)
+        pair_of = self._pair_of(md)
+        c = self._contract(h["address"], "TrancheMarket")
+        tx = self._write(h, c.functions.fillBundleOffer(market, oid, q["ask_ids"], q["units"], floor))
+        fills = self._fills_of(tx, h, market, q["buyer"], pair_of)
+        ev = next((e for e in self._events(tx, c, "BundleOfferFilled", h["address"])
+                   if _eq(e["marketToken"], market) and e["bundleId"] == oid), None)
+        if ev is None:
+            add_missing_event_warning(tx, h["contract"], "BundleOfferFilled", ("pays", "buyer_paid", "leftover"))
+        return {**tx, "offer_id": oid, "units": q["units"], "ask_ids": q["ask_ids"], "min_leftover": pair_of(floor),
+                "fills": fills, "pays": pair_of(ev["base"]) if ev else None,
+                "buyer_paid": pair_of(ev["buyerPaid"]) if ev else None, "leftover": pair_of(ev["leftover"]) if ev else None}
+
+    def _fill_quote(self, market: str, oid: int, units_in: Union[int, str], asks: Optional[List[int]]) -> Dict[str, Any]:
+        """A fill of offer against outcomes ``oid``: the units, the legs (given orders, else the cheapest that fit),
+        the money, and why it would be refused."""
+        h = self._public_host()
+        c = self._contract(h["address"], "TrancheMarket")
+        md = self._market_data(h, market)
+        n = int(c.functions.getNumOutcomes(market).call())
+        offer = _against_offer_of(h, market, oid, c.functions.marketBundleOffers(market, oid).call(), n)
+        info = self.client.mains.get(md["ecosystem"])
+        pair_of = self._pair_of(md)
+        rate = 0 if is_zero_address(offer["buyer"]) else int(self.client.taxes.get_tax_rate(market, offer["buyer"]))
+        price = offer["price_per_unit"]
+        affordable = 0 if price == 0 else (offer["escrow"] * PRICE_ONE * PRICE_ONE * 10_000
+                                           // (price * info.pair_unit * (10_000 + rate)))
+        units = min(offer["units"], affordable) if units_in == "max" else units_in
+        base = units * price * info.pair_unit // (PRICE_ONE * PRICE_ONE)
+        q = {"offer_id": oid, "buyer": offer["buyer"], "outcomes": offer["outcomes"], "units": units, "ask_ids": [],
+             "legs": [], "pays": pair_of(base), "spent": pair_of(0), "leftover": pair_of(0), "blocked": None}
+
+        def stop(reason, message):
+            return {**q, "blocked": {"reason": reason, "message": message}}
+        closed = self._against_block(h, market, md, None)
+        if closed:
+            return {**q, "blocked": closed}
+        if not offer["active"] or units == 0 or units > offer["units"]:
+            return stop("bundle", f"Offer against outcomes {oid} is closed (filled or cancelled), or does not exist."
+                        if not offer["active"] else f"Offer {oid} has {offer['units']} units of payout left (raw); "
+                                                    f"{units} can't fill.")
+        token_price = self._contract(market, "FactoryToken").functions.getPairPrice().call()
+        ceiling = _UNIT_CEILING_BP * 10 ** 14 * token_price // info.pair_unit
+        if price > ceiling:
+            return stop("above ceiling", f"Offer {oid} pays {offer['price']} per unit, above the "
+                                         f"{format_units(ceiling, 18)} a unit fills at now (99% of a market token at its "
+                                         "live price): it waits.")
+        if base == 0 or base + base * rate // 10_000 > offer["escrow"]:
+            return stop("bundle", f"Offer {oid}'s money pays for {affordable} units of payout now (raw); {units} is more.")
+        rows = self.client.market_reader.get_all_outcomes(h["address"], market)
+        pot = md["general_pot"] + sum(r["total_cost"] for r in rows)
+        if pot == 0:
+            return stop("set too small", f"Market {market} is empty (every share was returned): no outcome has a share to "
+                                         "buy.")
+        if asks is not None and len(asks) != len(offer["outcomes"]):
+            return stop("one ask per option", f"Offer {oid} pays on {len(offer['outcomes'])} outcomes "
+                                              f"({', '.join(str(i) for i in offer['outcomes'])}): give one sell order for "
+                                              f"each, in outcome order; got {len(asks)}.")
+        book = self.get_market_orders(market, active_only=True, host="public") if asks is None else []
+        legs, spent = [], 0
+        for k, outcome in enumerate(offer["outcomes"]):
+            shares = units * rows[outcome]["circulating_shares"] // pot
+
+            def fits(x, outcome=outcome, shares=shares):
+                return (x["active"] and x["outcome_id"] == outcome and not x["is_market_price"]
+                        and not _eq(x["seller"], offer["buyer"]) and 0 < shares <= x["amount"]
+                        and shares * x["price_per_share"] * info.pair_unit // (PRICE_ONE * PRICE_ONE) > 0)
+            if asks is not None:
+                order = self._read_order(h, market, asks[k])
+                if not fits(order):
+                    return stop("ask", f"Sell order {asks[k]} can't fill outcome {outcome}'s leg ({shares} shares, raw): it "
+                                       "must be open, of that outcome, priced, not the offer buyer's own, and hold enough.")
+            else:
+                cands = sorted((x for x in book if fits(x)), key=lambda x: (x["price_per_share"], x["order_id"]))
+                if not cands:
+                    return stop("no ask", f"No priced sell order on outcome {outcome} holds the {shares} shares (raw) its "
+                                          "leg needs (or only the offer buyer's own).")
+                order = cands[0]
+            cost = shares * order["price_per_share"] * info.pair_unit // (PRICE_ONE * PRICE_ONE)
+            spent += cost
+            legs.append({"outcome": outcome, "order_id": order["order_id"], "seller": order["seller"], "shares": shares,
+                         "cost": pair_of(cost)})
+        filled = {**q, "ask_ids": [x["order_id"] for x in legs], "legs": legs, "spent": pair_of(spent),
+                  "leftover": pair_of(base - spent if spent <= base else 0)}
+        if spent > base:
+            filled["blocked"] = {"reason": "asks above the bundle",
+                                 "message": f"The sell orders cost {spent} together (raw), above the {base} offer {oid} "
+                                            "pays for these units."}
+        return filled
+
     def reprice_orders(self, market: str, changes: Sequence[Dict[str, Any]], host: Optional[str] = None) -> Dict[str, Any]:
         """New prices for your sell orders, in one transaction: each ``{"order_id", "price_per_share"}`` (0.001 to
         1,000,000 of the pair asset per share, never 0: a str/float/Decimal like 0.42, or an int scaled by 1e18). The
@@ -843,8 +1294,8 @@ class OrderBookModule(BaseModule):
         d = self._host_contract(host).functions.getMarketData(market).call()
         if is_zero_address(d[0]):
             raise ValidationError("unknown market", f"{market} is not a market on host {host['address']}.")
-        return {"market_token": d[0], "creator": d[1], "ecosystem": d[2], "usdc": d[3], "resolved": d[8],
-                "total_odds_weight": d[10]}
+        return {"market_token": d[0], "creator": d[1], "ecosystem": d[2], "usdc": d[3], "end_time": d[6],
+                "resolved": d[8], "general_pot": d[9], "total_odds_weight": d[10]}
 
     def _read_order(self, host: Dict[str, str], market: str, order_id: int) -> Dict[str, Any]:
         seller, outcome_id, amount, total_amount, price_per_share, active = \

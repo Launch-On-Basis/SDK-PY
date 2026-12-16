@@ -38,6 +38,12 @@ class MainInfo:
     is_default: bool
 
 
+def _rank_mains(mains: List[MainInfo]) -> List[MainInfo]:
+    """The mains in lookup order (a stable sort): active before paused (``active``: the pair is on), and within each
+    the ones the address book lists (``key`` set) before the others. TS: ``rankMains``."""
+    return sorted(mains, key=lambda m: (0 if m.active else 2) + (0 if m.key is not None else 1))
+
+
 def pair_amount(raw: int, info: MainInfo) -> Amount:
     """An amount in a main's pair asset (scaled by ``pair_unit``)."""
     return to_amount(raw, info.pair_decimals, "pairAsset", info.pair_asset, info.pair_symbol)
@@ -64,13 +70,16 @@ class MainsModule(BaseModule):
         return next((m for m in book["mains"] if m.get("key") == book["defaultMain"]), None)
 
     def list(self) -> List[MainInfo]:
-        """Every main (paused ones included; mains are never removed from the list)."""
+        """Every main (paused ones included; mains are never removed from the list), the live ones first: active mains
+        the address book lists, then other active mains, then paused ones (the book's first). A lookup by symbol over
+        this list (the first match) so lands on the live main when a paused one shares its symbol (a main replaced by a
+        new deployment)."""
         if is_zero_address(self.client.addresses["swap"]):
             return []
         if self._list_cache is None:
             swap = self._swap
             count = swap.functions.pairCount().call()
-            self._list_cache = [self.get(swap.functions.pairList(i).call()) for i in range(count)]
+            self._list_cache = _rank_mains([self.get(swap.functions.pairList(i).call()) for i in range(count)])
         return self._list_cache
 
     def default(self) -> MainInfo:

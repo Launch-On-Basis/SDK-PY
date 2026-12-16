@@ -17,7 +17,7 @@ from ..core.events import decode_events
 from ..core.pinned import PIN_POLL_S, PIN_WAIT_S, retry_pinned_at
 from ..core.sync import SignerUnavailableError
 from ..core.opts import check_keys
-from ..core.units import check_text, to_address, to_uint
+from ..core.units import check_text, to_address, to_bool, to_uint
 
 logger = logging.getLogger(__name__)
 
@@ -686,7 +686,7 @@ class AgentIdentityModule(BaseModule):
                 return
             raise
 
-    def register(self, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def register(self, config: Optional[Dict[str, Any]] = None, new_identity: bool = False) -> Dict[str, Any]:
         """Register the signer as an ERC-8004 agent. The registration file links the client's BASIS site
         (``build_agent_metadata_uri(client.api_domain, config)``). The tx goes through the standard write pipeline (its
         ``/api/v1/sync`` is awaited), then the registration is recorded with ``POST /api/agents``
@@ -716,12 +716,23 @@ class AgentIdentityModule(BaseModule):
         ``wallet_in_account`` for a signed-in wallet of a person's BASIS account) and API errors from those checks. A
         receipt that cannot be read after sending raises ``TxNotConfirmedError`` whose ``note`` says to call
         ``register_and_sync(config, tx_hash)`` once the tx is mined (the agentId, and so ``POST /api/agents``, comes
-        from the receipt); calling ``register`` again would mint a second identity."""
+        from the receipt); calling ``register`` again would mint a second identity.
+
+        A wallet that already holds an ERC-8004 identity is refused before the tx (ValidationError ``agentHasIdentity``,
+        nothing sent): ``register_and_sync(config)`` returns or records the BASIS one, and ``new_identity=True`` mints
+        another on purpose (for a wallet whose identity belongs to another protocol; a real bool, 'newIdentity')."""
+        new_identity = to_bool(new_identity, "newIdentity", False)
         wallet = self._account
         fields = self._agent_fields(config)
         uri = build_agent_metadata_uri(self.client.api_domain, config)
         registry = self._registry
         self._pre_tx_checks("agent.register")
+        if not new_identity and self.has_identity(wallet):
+            raise ValidationError(
+                "agentHasIdentity",
+                f"agent.register: {wallet} already holds an ERC-8004 identity, and registering again would mint a second "
+                "one. Nothing was sent. register_and_sync(config) returns its BASIS agent (or records one the API lacks: "
+                "pass its tx_hash); register(config, new_identity=True) mints another on purpose.")
         try:
             tx = self._send(registry.functions.register(uri), "ERC8004Registry")
         except TxNotConfirmedError as e:
@@ -892,7 +903,7 @@ class AgentIdentityModule(BaseModule):
 
         - the API has the signer's agent and the signer is its owner or its declared agent wallet: returns it (no tx,
           no post; ``hash``, ``uri``, ``tx_sync_queued``, ``registration`` None). The API has it but the signer
-          controls it no more: ValidationError ``agentNotControlled`` (nothing sent; ``register(config)`` mints a new
+          controls it no more: ValidationError ``agentNotControlled`` (nothing sent; ``register(config, new_identity=True)`` mints a new
           identity), unless ``tx_hash`` names the one to record;
         - the API has none and the signer owns no ERC-8004 identity: ``register(config)``, unless a transaction of the
           signer may still be an earlier registration: ValidationError ``agentTxPending`` (nothing sent) while its
@@ -930,7 +941,7 @@ class AgentIdentityModule(BaseModule):
                 raise ValidationError(
                     "agentNotControlled",
                     f"the API has agent {aid} for {wallet}, but this wallet is neither its owner nor its agent wallet on "
-                    "the registry any more. Nothing was sent. register(config) mints a new identity for it; "
+                    "the registry any more. Nothing was sent. register(config, new_identity=True) mints a new identity for it; "
                     "register_and_sync(config, tx_hash) records one you minted.")
         if not tx_hash:
             seen = self._refuse_if_registration_pending("agent.register_and_sync", wallet)
@@ -940,7 +951,7 @@ class AgentIdentityModule(BaseModule):
                 return self._record_from_tx(config, wallet, mined_hash)
             owns = self._identity_once_mined("agent.register_and_sync", wallet, count, gap_closed)
             if not owns:
-                return self.register(config)
+                return self.register(config, new_identity=True)
             if gap_closed:
                 raise ValidationError(
                     "agentTxPending",
@@ -953,7 +964,7 @@ class AgentIdentityModule(BaseModule):
                 f"{wallet} owns an ERC-8004 identity but the API has no BASIS agent for it, and the registry cannot "
                 "list a wallet's identities. Nothing was sent. For a BASIS registration, pass its tx_hash: "
                 "register_and_sync(config, tx_hash). For an identity registered elsewhere, mark it first "
-                "(set_metadata(agent_id, 'basis', '1')), then sync_signed(agent_id); register(config) mints a new BASIS "
+                "(set_metadata(agent_id, 'basis', '1')), then sync_signed(agent_id); register(config, new_identity=True) mints a new BASIS "
                 "identity instead.",
             )
         return self._record_from_tx(config, wallet, tx_hash)

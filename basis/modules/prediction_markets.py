@@ -423,8 +423,10 @@ class PredictionMarketsModule(MarketsBase):
         the market tokens it converts to, your fee, the set's size and share of the pot, its value at the live price,
         what the fee and the price impact cost you (paid in the pair asset), and ``blocked`` when ``mint_set`` would
         refuse it now. ``input``: the market's pair asset (default), its main, or the market token. ``minter``: whose fee
-        the quote takes (default the signer, else 0x0). Public markets only ('Sets closed' for a private one). Large sets
-        lose more to price impact than several small ones (``large_set``, ``high_cost``).
+        the quote takes (default the signer, else 0x0). Public markets only ('Sets closed' for a private one). Refused
+        ('Sets closed', naming why) while sets cannot trade: betting still open, the market open-ended, resolved or
+        paused, the book stopped, more than 150 outcomes. Large sets lose more to price impact than several small ones
+        (``large_set``, ``high_cost``).
         Returns {'input', 'amount' (Amount, input token), 'tokens' (market tokens before the fee), 'fee' (your fee in
         market tokens: you earn it back from your buyers' fees, see ``get_earn_back``), 'net_tokens' (tokens - fee: what
         the set is worth), 'fraction' (the set's size against the pot before the mint, 1e18 = the whole market),
@@ -432,8 +434,8 @@ class PredictionMarketsModule(MarketsBase):
         'spot_value' (net_tokens at the market token's live price, Amount in the pair asset), 'cost_bps' (paid in the
         pair asset: what the fee and the mint's price impact cost, bps of the input; None for another input),
         'high_cost' (cost_bps above 2%), 'min_tokens' (the floor ``mint_set`` would send: net_tokens less the client's
-        trade slippage, raw), 'blocked' ({'reason', 'message'}: sets closed, under the minimum, a presale whitelist, an
-        empty market; or None)}."""
+        trade slippage, raw), 'blocked' ({'reason', 'message'}: under the minimum, a presale whitelist, an empty market; or
+        None)}."""
         market = to_address(market, "market")
         input_in = None if input is None else to_address(input, "input")
         if minter is None:
@@ -443,6 +445,9 @@ class PredictionMarketsModule(MarketsBase):
         md = self._public_market(market)
         token_in = self._set_input(market, md, input_in)
         raw = self._set_amount(amount, token_in)
+        closed = self._sets_block(market, md)
+        if closed:
+            raise ValidationError(closed["reason"], closed["message"])
         return self._mint_quote(market, md, token_in, raw, who, None)
 
     def _mint_quote(self, market: str, md: Dict[str, Any], token_in: str, raw: int, minter: str,

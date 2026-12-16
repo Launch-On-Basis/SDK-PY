@@ -311,7 +311,7 @@ class MarketResolution(TypedDict, total=False):
     bondToken: Optional[str]
     bondDecimals: Optional[int]
     requiredBond: Optional[Dict[str, Optional[RawAmount]]]
-    canProposeAt: Optional[Dict[str, int]]
+    canProposeAt: Optional[Dict[str, Optional[int]]]
     proposal: Optional[Dict[str, Any]]
     tally: Optional[Dict[str, Any]]
     finalize: Optional[Literal["finalizeUncontested", "finalizeMarket", "finalize"]]

@@ -321,7 +321,7 @@ class FactoryModule(BaseModule):
           any read (rule ``name``).
         - hybrid_multiplier: 1-100. Normal token: higher keeps more of the price as a floor. Reversed (meme+) token:
           higher is closer to a fixed-supply token. The floor is measured in the pair asset, which can move itself.
-        - start_lp: launch liquidity in basis points of the main's seed: 1000-100000, i.e. 10% to 1000%. Higher also
+        - start_lp: launch liquidity in basis points of the main's seed: 5000-100000, i.e. 50% to 1000%. Higher also
           means a larger launch supply (see ``reversed``).
         - frozen / rewards_enabled / auto_vest / gradual_autovest / reversed: real booleans only (a str ``"false"``,
           or 1 are refused with ``ValidationError(field)``; None = the default False: the flags are fixed for life).
@@ -601,8 +601,8 @@ class FactoryModule(BaseModule):
             raise ValidationError("auto-vest duration 1-990 days", f"autoVestDuration must be 1-990 days, got {duration}.")
         if frozen and presale == 0:
             raise ValidationError("frozen needs presale", "A frozen (invite-only) token needs presaleTokens > 0.")
-        if lp < 1000 or lp > 100000:
-            raise ValidationError("invalid starting LP", f"startLP is basis points of the main's seed, 1000-100000 (10%-1000%); got {lp}.")
+        if lp < 5000 or lp > 100000:
+            raise ValidationError("invalid starting LP", f"startLP is basis points of the main's seed, 5000-100000 (50%-1000%); got {lp}.")
         if supply < 1 or supply > max_supply:
             raise ValidationError("invalid supply multiplier",
                                   f"supplyMultiplier must be 1-{max_supply} for {info.symbol}, got {supply}.")

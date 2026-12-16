@@ -152,7 +152,7 @@ class PrivateMarketsModule(MarketsBase):
         """As on chain: invite-only markets need the bettor invited (checked first), then a dated market closes at
         end_time, and every market (dated ones too) at its first panel vote. A proposal plays no part here: the panel
         resolves."""
-        can_buy = self.can_user_buy(market, buyer) if md["is_private"] else True
+        can_buy = self._invited(market, buyer) if md["is_private"] else True
         first_vote = self.get_first_vote_time(market)
         if not can_buy:
             return {"reason": "not invited", "message": f"Market {market} is invite-only and {buyer} is not on its buyer list."}
@@ -425,13 +425,21 @@ class PrivateMarketsModule(MarketsBase):
         return self.get_ranking(market, key)["tie_mask"]
 
     def can_user_buy(self, market: str, user: str) -> bool:
-        """May ``user`` bet on this invite-only market? The creator is always allowed (set at
-        creation, with no ``PrivateBuyerSet`` event). The whole invite list is in the API:
-        ``client.api.get_market(market)["invited"]`` / ``["invitedCount"]`` (built from ``PrivateBuyerSet``, so it never
-        lists the creator); a wallet's voter and buyer roles: ``client.api.get_wallet_roles(wallet)["privateMarkets"]``."""
+        """Does the invite rule let ``user`` bet on this private market? True on a market that is not invite-only
+        (anyone may bet there); on an invite-only one, True for an invited wallet and for the creator (always allowed,
+        set at creation, with no ``PrivateBuyerSet`` event). Only the invite rule: whether betting is open now is
+        ``check_buy``'s answer. A market not on the private host: ValidationError('unknown market'). The whole invite
+        list is in the API: ``client.api.get_market(market)["invited"]`` / ``["invitedCount"]`` (built from
+        ``PrivateBuyerSet``, so it never lists the creator); a wallet's voter and buyer roles:
+        ``client.api.get_wallet_roles(wallet)["privateMarkets"]``."""
         market = to_address(market, "market")
         user = to_address(user, "user")
-        return self._phost.functions.userCanBuyEvent(market, user).call()
+        md = self._require_market(market)
+        return self._invited(market, user) if md["is_private"] else True
+
+    def _invited(self, market: str, user: str) -> bool:
+        """The host's invite list: ``user`` invited to (or the creator of) invite-only ``market``."""
+        return bool(self._phost.functions.userCanBuyEvent(market, user).call())
 
     def get_voter_panel(self, market: str) -> Dict[str, Any]:
         """The voter panel with every voter's vote (key, ranking, INVALID), the first vote time, the window and its
